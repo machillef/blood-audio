@@ -1,0 +1,11 @@
+build/
+.blood/
+*.wav
+!examples/**/*.wav
+!docs/**/*.wav
+*.png
+!docs/**/*.png
+__pycache__/
+*.pyc
+.claude/
+.agents/
