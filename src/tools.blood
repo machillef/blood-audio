@@ -1,0 +1,175 @@
+/// The one description of every command. CLI help, MCP schemas and argument checks all come from this table.
+namespace blood_audio
+
+pub struct Arg { pub name: str, pub kind: str, pub needed: bool, pub says: str }
+pub struct Tool { pub name: str, pub says: str, pub args: Vec<Arg> }
+
+/// A command starts at the margin. Its arguments follow: name, type, text. "!" marks a required one.
+const TOOLS: str = "
+guide: How projects work, every voice with its fields, and an example. Read it once before the first sound.
+open: Open a project file, or start a new one. Returns its sounds, music and what is in them.
+  file text! Path of the project file, such as audio/game.json.
+  new flag Start a new one. Refuses to replace a file.
+  name text Name for a new one.
+edit: Do several changes at once. They all land, or none does. Renders what changed, and returns new and fixed findings and how the measurements moved.
+  file text! Path of the project file.
+  changes list! Changes in order: [{'do': 'sound', 'id': 'pickup', 'layers': [{'voice': 'chime', 'hz': 'E6', 'ms': 300}]}, {'do': 'layer', 'of': 'pickup', 'id': 'chime', 'hz': 'G6'}]. Do is sound, music, layer, track, remove, copy or project. See guide.
+  dry flag Try it and report, but leave the file as it was.
+inspect: Describe a project, one sound or piece of it, or a .wav file: length, sample rate, loudness, peak, bands, and the seam of a loop.
+  file text! Path of the project file, or of a .wav.
+  id text Only this sound or piece, with every field filled in.
+  loop flag Treat a .wav as a loop and measure its seam. Pieces of a project know it themselves.
+validate: Render the project and list what is wrong: silence, clipping, clicks, loop seams, wrong loudness, mud, harshness.
+  file text! Path of the project file, or of a .wav.
+  id text Only this sound or piece.
+  loop flag Treat a .wav as a loop.
+qa: As validate, with all measurements of every take, and targets of your own.
+  file text! Path of the project file, or of a .wav.
+  id text Only this sound or piece.
+  loop flag Treat a .wav as a loop.
+  lufs number Loudness it should have, within 1.5. A project knows its own, a .wav has none.
+  peak number Highest true peak it may have, in dBTP. Defaults to -1 for a .wav.
+render: Write .wav files. The same project always gives the same bytes, and the hash of each file proves it.
+  file text! Path of the project file.
+  id text Only this sound or piece.
+  out text A folder, or a .wav name if only one file comes out. Defaults to the project's name with -wav.
+  variation number Only this take of a sound.
+  variations number Render this many takes instead of what the sound asks for, up to 32.
+  stems flag Also write each layer of a sound and each instrument group of a piece, as they are before loudness and limiter.
+  bits number 16 or 24. Defaults to 16.
+visualize: Draw wave, spectrogram, loudness and peak as a picture. Loops also show their seam.
+  file text! Path of the project file, or of a .wav.
+  id text Only this sound or piece. Without it, one picture shows the whole project.
+  variation number Which take of the sound. Without it, all of them are shown.
+  variations number Draw this many takes, up to 32.
+  loop flag Treat a .wav as a loop.
+  out text Where to save the PNG. The CLI defaults to the file's name.
+  width number Defaults to 1280.
+play: Play it on this machine's speakers. Fails politely when there is no sound device.
+  file text! Path of the project file, or of a .wav.
+  id text The sound or piece. Needed if the project has several.
+  variation number Which take of the sound. Defaults to 1.
+  times number How often in a row, up to 20, to hear a loop go around. Defaults to 1.
+export: Write everything a game needs into one folder: .wav files, manifest.json and blood-audio.js, a small WebAudio player without dependencies.
+  file text! Path of the project file.
+  out text! The folder.
+  bits number 16 or 24. Defaults to 16.
+usage: How often each command ran on this machine, how long it took and which errors came back, from the local usage log.
+  days number Only the last days. Leave it out for everything.
+"
+
+const GUIDE: str = "A project is one JSON file with sounds (short effects) and music (loops and pieces). Everything is synthesised at 48 kHz, and the same file always gives the same bytes.
+Times are milliseconds unless a field says seconds. Levels are dB. A pitch is a number in Hz or a note such as 'C5' or 'F#3'. A4 is 440 Hz.
+
+1. open with new. Then edit with a list of changes. It renders what changed and tells what became wrong and what got fixed.
+2. visualize shows wave and spectrogram. Look at it: you cannot hear, but you can see late starts, dull or harsh spectra and hard edges.
+3. validate. Fix errors. For a warning, change the sound or list the code in its allow.
+4. render for .wav files, export for a folder a web game can load.
+
+Changes: {'do': 'sound' or 'music', 'id', fields} adds one or changes the fields given. null takes a field away, a list replaces the old list.
+{'do': 'layer', 'of': sound, 'id', fields} and {'do': 'track', 'of': piece, 'id', fields} add or change one part.
+{'do': 'remove', 'id'} or with 'of' for a part. {'do': 'copy', 'id', 'to'}. {'do': 'project', 'name'}.
+
+Example:
+[{'do': 'sound', 'id': 'step', 'variations': 5, 'vary': {'pitch': 1.5, 'gain': 3, 'time': 8}, 'channels': 1, 'lufs': -24, 'layers': [
+   {'voice': 'tap', 'hz': 130, 'to': 60, 'ms': 90}, {'voice': 'scrape', 'hz': 1200, 'to': 700, 'ms': 110, 'at': 12, 'gain': -8}]},
+ {'do': 'music', 'id': 'theme', 'bpm': 112, 'key': 'D', 'scale': 'dorian', 'bars': 2, 'tracks': [
+   {'voice': 'chip', 'octave': 5, 'steps': '1.3.5~~.8.5.3~~. | 7.5.4~~.3.2.1~~.', 'gain': -4},
+   {'voice': 'bass', 'octave': 2, 'steps': '1~~.1.1.5~~.5.5.'}, {'voice': 'drum', 'role': 'kick', 'steps': 'x...x...'}]}]
+
+Effects: layer a body (tap, sub, strike), a texture (scrape, brush) and air. Start the main layer at 0. Two to four layers are enough.
+Loudness: steps -26 to -22, interface -22 to -18, impacts -18 to -14, music -20 to -16 LUFS. Very short sounds have high peaks and cannot be loud.
+Files are named id.wav, or id.1.wav, id.2.wav and so on for a sound with variations.
+"
+/// The tables quote with ' to stay readable. One after a letter and before a letter is an apostrophe.
+pub fn plain(words: str) -> str {
+    let out: str = ""
+    let parts = words.split("'")
+    for i in 0..parts.len() {
+        if i > 0 { out.push(if letter(parts[i - 1], true) && letter(parts[i], false) { "'" } else { "\"" }) }
+        out.push(parts[i])
+    }
+    out
+}
+priv fn letter(part: str, last: bool) -> bool {
+    if part.len() == 0 { return false }
+    let c = part.byte(if last { part.len() - 1 } else { 0 }) | 32
+    c >= 'a' && c <= 'z'
+}
+pub fn guide() -> str {
+    let b = Book.new()
+    let out = plain(GUIDE)
+    for name in ["sound", "vary", "layer", "music", "track"] { out.push("\n${b.print(name, false)}") }
+    out.push("\nVoices, each with its own fields. In a track the steps give hz and ms.\n${b.print("", true)}")
+    out
+}
+
+pub fn tools() -> Vec<Tool> {
+    let out: Vec<Tool> = []
+    for line in TOOLS.lines() {
+        if line == "" { continue }
+        if !line.starts_with("  ") {
+            let cut = line.find(":") ?? 0
+            out.push(Tool { name: line[0..cut].clone(), says: plain(line[cut + 2..]), args: [] })
+            continue
+        }
+        let words = line.clone().trim().split(" ")
+        let from = 4 + words[0].len() + words[1].len()
+        let last = out.len() - 1
+        out[last].args.push(Arg { name: words[0].clone(), kind: words[1].replace("!", ""), needed: words[1].ends_with("!"), says: plain(line[from..]) })
+    }
+    out
+}
+pub fn tool(name: str) -> Tool fails { Fault } {
+    for t in move tools() { if t.name == name { return t } }
+    fail Fault { code: "bad_command", says: "there is no command \"$name\"", hint: "Commands: ${std.text.join([t.name.clone() for t in tools()], ", ")}" }
+}
+
+pub fn schema(t: Tool) -> std.json.Value {
+    let props = obj()
+    let must: Vec<std.json.Value> = []
+    for a in t.args {
+        if a.needed { must.push(text(a.name)) }
+        let o = obj()
+        match a.kind {
+            k if k == "text" => { o = (move o).put("type", text("string")) }
+            k if k == "flag" => { o = (move o).put("type", text("boolean")) }
+            k if k == "list" => { o = (move o).put("type", text("array")).put("items", obj().put("type", text("object")).done()) }
+            _ => { o = (move o).put("type", text("number")) }
+        }
+        props = (move props).put(a.name, (move o).put("description", text(a.says)).done())
+    }
+    obj().put("type", text("object")).put("properties", (move props).done()).put("required", list(must)).put("additionalProperties", flag(false)).done()
+}
+
+/// Refuse arguments nobody reads and those of the wrong type.
+pub fn fits(v: std.json.Value, t: Tool) fails { Fault } {
+    let .Object { keys, .. } = v else { fail bad("${t.name}: expected an object with arguments, not ${v.encode()}") }
+    let names = [a.name.clone() for a in t.args]
+    for i in 0..keys.len() {
+        if !names.contains(keys.get(i)) { fail Fault { code: "bad_argument", says: "${t.name}: unknown argument \"${keys.get(i)}\"", hint: "Arguments: ${std.text.join(names, ", ")}" } }
+    }
+    for a in t.args {
+        let x = at(v, a.name)
+        if x.is_null() {
+            if a.needed { fail Fault { code: "bad_argument", says: "${t.name}: \"${a.name}\" is missing", hint: a.says.clone() } }
+            continue
+        }
+        let good = match a.kind {
+            k if k == "text" => x.is_str(), k if k == "number" => x.is_number(), k if k == "flag" => x.is_bool(), _ => x.is_array()
+        }
+        if !good { fail Fault { code: "bad_argument", says: "${t.name}: \"${a.name}\" must be a ${a.kind}, not ${x.encode()}", hint: a.says.clone() } }
+    }
+}
+
+pub fn help(t: Tool) -> str {
+    let out = "blood-audio ${t.name}${if t.args.len() == 0 { "" } else if t.args[0].name == "file" { " FILE [--argument value ...]" } else { " [--argument value ...]" }}\n\n${t.says}\n"
+    if t.args.len() > 0 { out.push("\nArguments, ! means required:\n") }
+    for a in t.args {
+        let head = "  ${a.name} ${a.kind}${if a.needed { "!" } else { "" }}"
+        out.push(head)
+        for _ in head.len()..20 { out.push(" ") }
+        out.push(" ${a.says}\n")
+    }
+    out
+}

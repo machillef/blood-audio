@@ -1,0 +1,10 @@
+/// Sounds, music, checks, pictures and every command, over Blood's own audio and image packages. No C code.
+Package {
+    name: "blood_audio"
+    entry: "blood_audio.main"
+    deps: [
+        Dep { name: "audio", source: .Blood, caps: [.Fs] }
+        Dep { name: "audio.sfx", source: .Blood, caps: [.Fs] }
+        Dep { name: "image", source: .Blood }
+    ]
+}

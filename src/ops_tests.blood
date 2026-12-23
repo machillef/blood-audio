@@ -1,0 +1,103 @@
+/// Commands through both doors, edits, refusals and the usage log, all in memory.
+namespace blood_audio
+
+fn send(log: Log, name: str, args: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    let a = respond(log, js("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}")) ?? .Null
+    js(word(items(at(at(a, "result"), "content"))[0], "text"))
+}
+fn says(v: std.json.Value) -> str { "${word(at(v, "error"), "code")}: ${word(at(v, "error"), "says")}" }
+
+const START: str = "{\"name\":\"t\",\"sounds\":[{\"id\":\"hit\",\"layers\":[{\"id\":\"body\",\"voice\":\"tap\",\"hz\":200}]}],\"music\":[{\"id\":\"tune\",\"bars\":1,\"tracks\":[{\"id\":\"lead\",\"voice\":\"chip\",\"steps\":\"1.3.\"}]}]}"
+
+test "edits land together or not at all" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Empty, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.sys.Fs.write_atomic("/p.json", START)?
+        let log = Log {}
+        // The second change is wrong, so the first is not kept either.
+        let bad_one = send(log, "edit", "{\"file\":\"/p.json\",\"changes\":[{\"do\":\"remove\",\"id\":\"hit\"},{\"do\":\"sound\",\"id\":\"b\",\"layers\":[{\"voice\":\"tap\",\"hz\":5}]}]}")
+        assert says(bad_one) == "bad_value: change 2 of 2: b/tap: \"hz\" must be 20 to 20000 Hz or a note such as \"C5\", not 5. Nothing was changed"
+        assert std.sys.Fs.read_text("/p.json")? == START
+        // A dry run answers the same and writes nothing.
+        let changes = "\"changes\":[{\"do\":\"layer\",\"of\":\"hit\",\"id\":\"body\",\"hz\":300},{\"do\":\"layer\",\"of\":\"hit\",\"voice\":\"brush\"},{\"do\":\"copy\",\"id\":\"hit\",\"to\":\"hit2\"},{\"do\":\"track\",\"of\":\"tune\",\"id\":\"lead\",\"voice\":\"string\"},{\"do\":\"sound\",\"id\":\"hit\",\"vary\":{\"pitch\":1},\"variations\":2}]"
+        let dry = send(log, "edit", "{\"file\":\"/p.json\",\"dry\":true,$changes}")
+        assert std.sys.Fs.read_text("/p.json")? == START
+        let wet = send(log, "edit", "{\"file\":\"/p.json\",$changes}")
+        assert at(wet, "hash").encode() == at(dry, "hash").encode() && at(wet, "clips").encode() == at(dry, "clips").encode()
+        assert at(wet, "changed").encode() == "[\"hit\",\"hit2\",\"tune\"]"
+        let now = js(std.sys.Fs.read_text("/p.json")?)
+        // Another voice drops the fields of the old one and keeps the shared ones.
+        assert at(items(at(now, "music"))[0], "tracks").encode() == "[{\"id\":\"lead\",\"voice\":\"string\",\"steps\":\"1.3.\"}]"
+        assert items(at(now, "sounds"))[0].encode() == "{\"id\":\"hit\",\"layers\":[{\"id\":\"body\",\"voice\":\"tap\",\"hz\":300},{\"id\":\"brush\",\"voice\":\"brush\"}],\"vary\":{\"pitch\":1},\"variations\":2}"
+        // Loudness moves from one number to a pair.
+        let quiet = send(log, "edit", "{\"file\":\"/p.json\",\"changes\":[{\"do\":\"sound\",\"id\":\"hit2\",\"lufs\":-30}]}")
+        assert items(at(items(at(quiet, "clips"))[0], "lufs")).len() == 2
+        // A change that makes something wrong says so, and the next one says what it fixed.
+        let worse = send(log, "edit", "{\"file\":\"/p.json\",\"changes\":[{\"do\":\"layer\",\"of\":\"hit2\",\"id\":\"body\",\"at\":200},{\"do\":\"layer\",\"of\":\"hit2\",\"id\":\"brush\",\"at\":200}]}")
+        assert word(items(at(worse, "new_findings"))[0], "code") == "late_start"
+        let better = send(log, "edit", "{\"file\":\"/p.json\",\"changes\":[{\"do\":\"layer\",\"of\":\"hit2\",\"id\":\"body\",\"at\":null},{\"do\":\"layer\",\"of\":\"hit2\",\"id\":\"brush\",\"at\":null}]}")
+        assert word(items(at(better, "fixed_findings"))[0], "code") == "late_start"
+    }
+}
+
+test "wrong input is refused with words that help" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Empty, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.sys.Fs.write_atomic("/p.json", START)?
+        let log = Log {}
+        for (change, want) in [
+            ("{\"do\":\"dance\"}", "bad_argument: unknown change"), ("{\"do\":\"sound\",\"id\":\"../x\",\"layers\":[]}", "bad_value: sound id \"../x\" cannot be a file name")
+            ("{\"do\":\"sound\",\"id\":\"tune\",\"layers\":[]}", "id_taken: \"tune\" is music already"), ("{\"do\":\"sound\",\"id\":\"n\"}", "bad_value: n: \"layers\" is missing")
+            ("{\"do\":\"sound\",\"id\":\"hit\",\"volume\":3}", "bad_value: hit: there is no field \"volume\""), ("{\"do\":\"sound\",\"id\":\"hit\",\"variations\":2.5}", "bad_value: hit: \"variations\" must be a whole number 1 to 32, not 2.5")
+            ("{\"do\":\"sound\",\"id\":\"hit\",\"vary\":{\"pitch\":99}}", "bad_value: hit: vary: \"pitch\" must be 0 to 12, not 99"), ("{\"do\":\"sound\",\"id\":\"hit\",\"allow\":[\"noise\"]}", "bad_value: hit: allow \"noise\" is no finding")
+            ("{\"do\":\"layer\",\"of\":\"hit\",\"voice\":\"kazoo\"}", "bad_value: hit/kazoo: there is no voice \"kazoo\" for sound"), ("{\"do\":\"track\",\"of\":\"tune\",\"voice\":\"tap\",\"steps\":\"1...\"}", "bad_value: tune/tap: there is no voice \"tap\" for music")
+            ("{\"do\":\"layer\",\"of\":\"tune\",\"voice\":\"tap\"}", "no_id: there is no sound \"tune\" to put a layer in"), ("{\"do\":\"track\",\"of\":\"tune\",\"id\":\"lead\",\"steps\":\"1.3\"}", "bad_value: tune/lead: \"steps\" has 3 steps")
+            ("{\"do\":\"track\",\"of\":\"tune\",\"id\":\"lead\",\"steps\":\"1.x.\"}", "bad_value: tune/lead: step 3 is \"x\""), ("{\"do\":\"track\",\"of\":\"tune\",\"id\":\"lead\",\"steps\":\"1é.\"}", "bad_value: tune/lead: step 2 is \"é\""), ("{\"do\":\"track\",\"of\":\"tune\",\"id\":\"lead\",\"hz\":440}", "bad_value: tune/lead: there is no field \"hz\"")
+            ("{\"do\":\"track\",\"of\":\"tune\",\"id\":\"lead\",\"arp\":[1,2,3]}", "bad_value: tune/lead: \"arp\" must be one or two numbers"), ("{\"do\":\"remove\",\"id\":\"nope\"}", "no_id: there is no sound or music \"nope\"")
+            ("{\"do\":\"copy\",\"id\":\"hit\",\"to\":\"tune\"}", "id_taken: there already is a \"tune\""), ("{\"do\":\"remove\",\"id\":\"hit\",\"why\":1}", "bad_argument: remove takes no \"why\"")
+        ] {
+            let got = says(send(log, "edit", "{\"file\":\"/p.json\",\"changes\":[$change]}"))
+            if !got.starts_with(want) { std.test.fail_msg("$change: $got") }
+        }
+        assert std.sys.Fs.read_text("/p.json")? == START
+        for (name, args, want) in [
+            ("sing", "{}", "bad_command"), ("open", "{}", "bad_argument"), ("open", "{\"file\":\"/none.json\"}", "no_file"), ("open", "{\"file\":\"/p.json\",\"new\":true}", "file_exists"), ("render", "{\"file\":\"/p.json\",\"bits\":8}", "bad_argument")
+            ("render", "{\"file\":\"/p.json\",\"id\":\"hit\",\"variation\":2}", "bad_argument"), ("render", "{\"file\":\"/p.json\",\"out\":\"/x.wav\"}", "bad_argument"), ("visualize", "{\"file\":\"/p.json\",\"width\":5}", "bad_argument")
+            ("qa", "{\"file\":\"/none.wav\"}", "no_file"), ("validate", "{\"file\":\"/p.json\",\"loop\":true}", "bad_argument"), ("play", "{\"file\":\"/p.json\"}", "bad_argument"), ("qa", "{\"file\":\"/p.json\",\"id\":7}", "bad_argument")
+        ] { let got = says(send(log, name, args)); if !got.starts_with("$want: ") { std.test.fail_msg("$name $args: $got") } }
+        for (body, want) in [("[", "bad_project"), ("[]", "bad_project"), ("{\"songs\":[]}", "bad_project"), ("{\"sounds\":{}}", "bad_project"), ("{\"sounds\":[7]}", "bad_value"), ("{\"sounds\":[{\"id\":\"a\",\"layers\":[3]}]}", "bad_value"), ("{\"sounds\":[{\"id\":\"a\",\"layers\":[]},{\"id\":\"a\",\"layers\":[]}]}", "bad_value"), ("{}", "empty")] {
+            std.sys.Fs.write_atomic("/b.json", body)?
+            let got = says(send(log, "validate", "{\"file\":\"/b.json\"}"))
+            if !got.starts_with("$want: ") { std.test.fail_msg("$body: $got") }
+        }
+        for body in ["", "RIFF", "RIFF\u{4}   WAVEfmt nothing here that a decoder could use at all"] {
+            std.sys.Fs.write_atomic("/b.wav", body)?
+            assert says(send(log, "inspect", "{\"file\":\"/b.wav\"}")).starts_with("bad_wav: ")
+        }
+    }
+}
+
+test "a file always gives the same bytes, here and on other machines" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Empty, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.sys.Fs.write_atomic("/p.json", START)?
+        let log = Log {}
+        let got = send(log, "render", "{\"file\":\"/p.json\",\"out\":\"/a\"}")
+        assert at(send(log, "render", "{\"file\":\"/p.json\",\"out\":\"/a\"}"), "files").encode() == at(got, "files").encode()
+        assert std.text.join([word(f, "hash") for f in items(at(got, "files"))], " ") == "9b923ef18c0d04ef77732b0ffe42e009 e83a5778f707eca40119da4c15475782"
+        // What render says about a file is what inspect finds in it.
+        let seen = send(log, "inspect", "{\"file\":\"/a/hit.wav\"}")
+        let made = items(at(got, "files"))[0]
+        assert at(seen, "hash").encode() == at(made, "hash").encode() && at(seen, "seconds").encode() == at(made, "seconds").encode() && ((num(seen, "lufs") - num(made, "lufs")).abs() < 0.05)
+    }
+}
+
+test "every command and field in the table is explained" {
+    for t in tools() { assert t.says.len() > 20; for a in t.args { assert a.says.len() > 3 && (a.kind == "text" || a.kind == "flag" || a.kind == "number" || a.kind == "list") } }
+    let book = Book.new()
+    for p in book.parts { for f in p.fields { assert f.says.len() > 2; if f.or != "!" && f.or != "-" { let one: Vec<Field> = [f.clone()]; sound_fields(filled(obj().done(), one), one, p.name)? } } }
+    // The example in the guide works as it stands.
+    let g = guide()
+    let body = g[(g.find("Example:\n")? + 9)..g.find("\n\nEffects:")?].clone()
+    let project = Project { name: "g", sounds: [], music: [] }
+    for c in items(js(body)) { let _ = project.change(c, book)? }
+    project.sound(book)?
+    assert project.sounds.len() == 1 && project.music.len() == 1
+}

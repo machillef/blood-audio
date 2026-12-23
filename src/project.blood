@@ -1,0 +1,186 @@
+/// The project file: reading, checking what it says, changing and writing it.
+namespace blood_audio
+
+/// Sounds and music stay as the JSON they were written in, so a file keeps only what somebody chose.
+pub struct Project { pub name: str, pub sounds: Vec<std.json.Value>, pub music: Vec<std.json.Value> }
+
+pub fn folder(path: str) -> str { std.path.parent(path) ?? "" }
+pub fn write_file(path: str, body: [u8]) needs { std.sys.Fs } fails { Fault } {
+    try {
+        if folder(path) != "" { std.sys.Fs.make_dir_all(folder(path))? }
+        std.sys.Fs.write_atomic(path, body)?
+    } catch { std.sys.IoError { .. } => fail Fault { code: "no_write", says: "cannot write $path" } }
+}
+
+pub fn load(path: str, book: Book) -> Project needs { std.sys.Fs } fails { Fault } {
+    let body = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail Fault { code: "no_file", says: "cannot read $path", hint: "Start a new project with open and new." }
+        std.Malformed { .. } => fail Fault { code: "bad_project", says: "$path is not a text file" }
+    }
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { at, .. } => fail Fault { code: "bad_project", says: "$path is not valid JSON near byte $at" } }
+    let .Object { keys, .. } = v else { fail Fault { code: "bad_project", says: "$path is not a project: it must hold an object" } }
+    for i in 0..keys.len() {
+        if keys.get(i) != "name" && keys.get(i) != "sounds" && keys.get(i) != "music" { fail Fault { code: "bad_project", says: "$path: a project has no \"${keys.get(i)}\"", hint: "It has name, sounds and music." } }
+    }
+    for k in ["sounds", "music"] { if !at(v, k).is_null() && !at(v, k).is_array() { fail Fault { code: "bad_project", says: "$path: \"$k\" must be a list" } } }
+    let p = Project { name: word(v, "name"), sounds: items(at(v, "sounds")), music: items(at(v, "music")) }
+    p.sound(book)?
+    p
+}
+pub fn Project.json(p: Project) -> std.json.Value {
+    obj().put("name", text(p.name)).put("sounds", list([s.clone() for s in p.sounds])).put("music", list([m.clone() for m in p.music])).done()
+}
+pub fn Project.ids(p: Project) -> Vec<str> {
+    let out = [word(s, "id") for s in p.sounds]
+    for m in p.music { out.push(word(m, "id")) }
+    out
+}
+/// The sound or piece with this id, and whether it is music.
+pub fn Project.find(p: Project, id: str) -> Option<(u64, bool)> {
+    for i in 0..p.sounds.len() { if word(p.sounds[i], "id") == id { return .Some((i, false)) } }
+    for i in 0..p.music.len() { if word(p.music[i], "id") == id { return .Some((i, true)) } }
+    .None
+}
+pub fn Project.item(p: Project, id: str) -> (std.json.Value, bool) fails { Fault } {
+    let .Some(found) = p.find(id) else { fail Fault { code: "no_id", says: "there is no sound or music \"$id\"", hint: if p.ids().len() == 0 { "The project is empty. Add something with edit." } else { "There is: ${std.text.join(p.ids(), ", ")}" } } }
+    let (i, music) = found
+    (if music { p.music[i].clone() } else { p.sounds[i].clone() }, music)
+}
+
+/// Whether everything in the project makes sense, before anything is rendered.
+pub fn Project.sound(p: Project, book: Book) fails { Fault } {
+    let seen: Vec<str> = []
+    for id in p.ids() {
+        if seen.contains(id) { fail bad_value("two things are called \"$id\"", "Every sound and piece needs its own id.") }
+        seen.push(id.clone())
+    }
+    for s in p.sounds { sound_item(s, false, book)? }
+    for m in p.music { sound_item(m, true, book)? }
+}
+priv fn good_id(id: str) -> bool {
+    if id == "" || id.len() > 64 { return false }
+    for i in 0..id.len() { let c = id.byte(i); if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') { break false } } else { true }
+}
+priv fn sound_item(v: std.json.Value, music: bool, book: Book) fails { Fault } {
+    let kind = if music { "music" } else { "sound" }
+    let id = word(v, "id")
+    if !good_id(id) { fail bad_value("$kind id ${at(v, "id").encode()} cannot be a file name", "Use up to 64 letters, digits, - and _.") }
+    sound_fields(v, book.fields(kind, ""), id)?
+    if !music && !at(v, "vary").is_null() { sound_fields(at(v, "vary"), book.fields("vary", ""), "$id: vary")? }
+    for a in items(at(v, "allow")) { if !CODES.split(", ").contains(a.as_str() ?? "") { fail bad_value("$id: allow ${a.encode()} is no finding", "Findings: $CODES") } }
+    let inner = if music { "track" } else { "layer" }
+    let all = items(at(v, if music { "tracks" } else { "layers" }))
+    if all.len() > 64 { fail bad_value("$id has ${all.len()} ${inner}s", "64 is the most.") }
+    let names: Vec<str> = []
+    for i in 0..all.len() {
+        let one = all[i]
+        let name = word(one, "id")
+        let place = "$id/${if name == "" { "$inner ${i + 1}" } else { name }}"
+        let voice = word(one, "voice")
+        if name != "" { if names.contains(name) { fail bad_value("$id has two ${inner}s called \"$name\"", "") }; names.push(name) }
+        let voices = [p.name.clone() for p in book.parts if p.place == "both" || p.place == kind]
+        if !voices.contains(voice) { fail bad_value("$place: ${if voice == "" { "\"voice\" is missing" } else { "there is no voice \"$voice\" for $kind" }}", "Voices: ${std.text.join(voices, ", ")}") }
+        sound_fields(one, book.fields(inner, voice), place)?
+        if voice == "chip" && !at(one, "arp").is_null() {
+            let arp = items(at(one, "arp"))
+            if arp.len() < 1 || arp.len() > 2 || (for a in arp { if !((a.as_f64() ?? 99.0).abs() <= 48.0) { break true } } else { false }) { fail bad_value("$place: \"arp\" must be one or two numbers from -48 to 48, not ${at(one, "arp").encode()}", "[4, 7] is a major chord.") }
+        }
+        if music { sound_steps(one, place, at(v, "beats").as_u64() ?? 4)? }
+    }
+}
+/// The steps without spaces and bar lines.
+pub fn bare(steps: str) -> str { steps.replace(" ", "").replace("|", "") }
+priv fn sound_steps(t: std.json.Value, place: str, beats: u64) fails { Fault } {
+    let steps = bare(word(t, "steps"))
+    let bar = beats * 4
+    if steps.len() == 0 || (steps.len() % bar != 0 && bar % steps.len() != 0) || steps.len() > bar * 128 { fail bad_value("$place: \"steps\" has ${steps.len()} steps, which is not a whole number of bars", "A bar has $bar steps. A shorter pattern must fit into a bar evenly.") }
+    let drum = word(t, "voice") == "drum"
+    for i in 0..steps.len() {
+        let c = steps.byte(i)
+        let degree = c >= '1' && c <= '9' || c >= 'a' && c <= 'f'
+        if !(c == '.' || (if drum { c == 'x' || c == 'X' || c == 'o' } else { degree || c == '~' })) { fail bad_value("$place: step ${i + 1} is \"${steps[i..i + (if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 })]}\"", if drum { "A drum takes x, X, o and dots." } else { "Use 1-9 and a-f for steps of the scale, ~ to hold and . to rest." }) }
+    }
+    let vels = bare(word(t, "vels"))
+    for i in 0..vels.len() {
+        if audio.parse_cell('x', vels.byte(i), 0.5).is_none() { fail bad_value("$place: \"vels\" cannot hold \"$vels\"", "Use 1-9, X, x, o, or . for the default.") }
+    }
+}
+
+const CHANGES: [str; 7] = ["sound", "music", "layer", "track", "remove", "copy", "project"]
+
+/// Does one change of an edit. The whole project is checked afterwards.
+pub fn Project.change(mut p: Project, c: std.json.Value, book: Book) -> str fails { Fault } {
+    let does = word(c, "do")
+    let id = word(c, "id")
+    let of = word(c, "of")
+    let rest = merged(c, obj().put("do", .Null).put("of", .Null).done())
+    let takes: Vec<str> = match does {
+        d if d == "sound" || d == "music" => { return p.put(does, id, rest, book)? }
+        d if d == "layer" || d == "track" => {
+            let found = p.find(of)
+            if !(if found is .Some(f) { f.1 == (does == "track") } else { false }) { fail Fault { code: "no_id", says: "there is no ${if does == "track" { "music" } else { "sound" }} \"$of\" to put a $does in", hint: "Name it in \"of\"." } }
+            let (whole, music) = p.item(of)?
+            let key = if music { "tracks" } else { "layers" }
+            let all = items(at(whole, key))
+            let i = for i in 0..all.len() { if id != "" && word(all[i], "id") == id { break i } } else { all.push(obj().done()); all.len() - 1 }
+            all[i] = inner(all[i], rest, does, book)
+            return p.put(if music { "music" } else { "sound" }, of, obj().put("id", text(of)).put(key, list(move all)).done(), book)?
+        }
+        d if d == "remove" => ["do", "id", "of"], d if d == "copy" => ["do", "id", "to"], d if d == "project" => ["do", "name"]
+        _ => fail Fault { code: "bad_argument", says: "unknown change ${c.encode()}", hint: "\"do\" must be one of: ${std.text.join([x.clone() for x in CHANGES], ", ")}" }
+    }
+    let .Object { keys, .. } = c else { fail bad("a change must be an object") }
+    for i in 0..keys.len() { if !takes.contains(keys.get(i)) { fail Fault { code: "bad_argument", says: "$does takes no \"${keys.get(i)}\"", hint: "It takes: ${std.text.join(takes, ", ")}" } } }
+    if does == "project" { p.name = word(c, "name"); return "" }
+    if does == "copy" {
+        let (whole, music) = p.item(id)?
+        let to = word(c, "to")
+        if p.find(to).is_some() { fail Fault { code: "id_taken", says: "there already is a \"$to\"" } }
+        let twin = merged(whole, obj().put("id", text(to)).done())
+        if music { p.music.push(twin) } else { p.sounds.push(twin) }
+        return to
+    }
+    let (whole, music) = p.item(if of == "" { id } else { of })?
+    if of == "" {
+        p.sounds = [s.clone() for s in p.sounds if word(s, "id") != id]
+        p.music = [m.clone() for m in p.music if word(m, "id") != id]
+        return id
+    }
+    let key = if music { "tracks" } else { "layers" }
+    let all = items(at(whole, key))
+    let left = [x.clone() for x in all if word(x, "id") != id]
+    if left.len() == all.len() { fail Fault { code: "no_id", says: "there is no \"$id\" in \"$of\"", hint: "There is: ${std.text.join([word(x, "id") for x in all], ", ")}" } }
+    p.put(if music { "music" } else { "sound" }, of, obj().put("id", text(of)).put(key, list(move left)).done(), book)?
+}
+/// Adds a sound or piece, or changes the one that has the id.
+priv fn Project.put(mut p: Project, kind: str, id: str, v: std.json.Value, book: Book) -> str fails { Fault } {
+    let music = kind == "music"
+    let found = p.find(id)
+    if found is .Some(f) && f.1 != music { fail Fault { code: "id_taken", says: "\"$id\" is ${if music { "a sound" } else { "music" }} already" } }
+    let old = if found is .Some(f) { if music { p.music[f.0].clone() } else { p.sounds[f.0].clone() } } else { obj().done() }
+    let next = merged(old, v)
+    let key = if music { "tracks" } else { "layers" }
+    // Every layer gets a name, so that the next change can point at it.
+    let all = items(at(next, key))
+    let names = [word(x, "id") for x in all]
+    for i in 0..all.len() {
+        if names[i] != "" || word(all[i], "voice") == "" { continue }
+        let voice = word(all[i], "voice")
+        let name = voice.clone()
+        let n: u64 = 2
+        while names.contains(name) { name = "$voice-$n"; n += 1 }
+        names[i] = name.clone()
+        all[i] = merged(obj().put("id", text(name)).done(), all[i])
+    }
+    if all.len() > 0 { next = merged(next, obj().put(key, list(move all)).done()) }
+    if found is .Some(f) { if music { p.music[f.0] = next } else { p.sounds[f.0] = next } } else if music { p.music.push(next) } else { p.sounds.push(next) }
+    id.clone()
+}
+/// A layer with changes. With another voice it keeps only what every voice has.
+priv fn inner(old: std.json.Value, v: std.json.Value, part: str, book: Book) -> std.json.Value {
+    let voice = word(v, "voice")
+    if voice == "" || voice == word(old, "voice") { return merged(old, v) }
+    let kept = obj()
+    for f in book.fields(part, "") { if !at(old, f.name).is_null() { kept = (move kept).put(f.name, at(old, f.name)) } }
+    merged((move kept).done(), v)
+}

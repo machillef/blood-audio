@@ -1,0 +1,242 @@
+/// Turns a sound or a piece of music into samples with the voices of Blood's audio and audio.sfx packages.
+namespace blood_audio
+
+/// One finished piece of audio. `take` counts from 1.
+pub struct Clip { pub id: str, pub take: u64, pub takes: u64, pub music: bool, pub looped: bool, pub mono: bool, pub buf: audio.Buffer, pub aim: Aim }
+/// What the audio should measure. Without a loudness any will do.
+@derive(Copy) pub struct Aim { pub lufs: Option<f32> = .None, pub peak: f32 = -1.0 }
+pub struct Stem { pub name: str, pub buf: audio.Buffer }
+
+pub fn Clip.label(c: Clip) -> str { if c.takes > 1 { "${c.id}.${c.take}" } else { c.id.clone() } }
+
+fn ms(x: f64) -> u64 { audio.ms_to_ns(x) }
+fn gain_of(db: f64) -> f64 { std.f64.pow(10.0, db / 20.0) }
+fn seed_of(a: u64, b: u64, c: u64) -> u64 { std.rand.splitmix_mix(std.rand.splitmix_mix(std.rand.splitmix_mix(a) ^ (b + 1)) ^ (c + 1)) }
+fn nothing(ns: u64) -> audio.sfx.Track { audio.sfx.Track.new(ns, audio.SR) }
+
+/// Voices that the score engine of the audio package plays.
+priv fn scored(book: Book, voice: str) -> bool { book.parts[book.find(voice) ?? 0].place == "both" }
+
+fn takes_of(v: std.json.Value) -> u64 { at(v, "variations").as_u64() ?? 1 }
+
+/// One take of a sound: every layer alone, then the mix, then the master.
+pub fn play_sound(v: std.json.Value, take: u64, book: Book) -> Clip {
+    let s = filled(v, book.fields("sound", ""))
+    let raw = layers(s, take, book)
+    let mix = nothing(length_of(raw))
+    for r in raw { mix.mix_buffer(r.buf, 0, 0.0) }
+    mix.add_early_reflections(part(s, "room"))
+    let mono = num(s, "channels") == 1.0
+    if mono { for i in 0..mix.frames() { let m = (mix.samples[i * 2] + mix.samples[i * 2 + 1]) * 0.5; mix.samples[i * 2] = m; mix.samples[i * 2 + 1] = m } }
+    let buf = audio.sfx.Track.to_buffer(move mix)
+    if num(s, "seconds") == 0.0 { trim(mut buf) }
+    ease(mut buf)
+    let aim = Aim { lufs: .Some(part(s, "lufs")), peak: part(s, "peak") }
+    let frames = buf.frames()
+    let done = audio.master_buffer_lufs(padded(buf), aim.lufs ?? 0.0, aim.peak)
+    done.samples.truncate(frames * 2)
+    Clip { id: word(s, "id"), take, takes: takes_of(v), music: false, looped: false, mono, buf: done, aim }
+}
+/// Loudness is defined over 400 ms, so a shorter sound counts with silence after it. Otherwise the meter would skip its last 100 ms.
+pub fn padded(buf: audio.Buffer) -> audio.Buffer {
+    let samples = buf.samples.clone()
+    let least = (buf.sample_rate.to_u64() * 2 + 4) / 5 * 2
+    while samples.len() < least { samples.push(0.0) }
+    audio.Buffer { sample_rate: buf.sample_rate, samples }
+}
+priv fn length_of(raw: [Stem]) -> u64 { let n: u64 = 1; for r in raw { n = std.num.max(n, r.buf.frames()) }; audio.frame_to_ns(n, audio.SR) }
+
+/// The layers of one take, placed and levelled but not mastered.
+pub fn layers(s: std.json.Value, take: u64, book: Book) -> Vec<Stem> {
+    let vary = filled(at(s, "vary"), book.fields("vary", ""))
+    let seed = whole(s, "seed", 1)
+    let all = items(at(s, "layers"))
+    let rng = std.rand.seeded(seed_of(seed, take, 0))
+    // The first take is the recipe as it is written.
+    let first = take == 1
+    let bend = if first { 1.0 } else { std.f64.pow(2.0, rng.range_f64(-1.0, 1.0) * num(vary, "pitch") / 12.0) }
+    let plans: Vec<(std.json.Value, f64, f64)> = []
+    let end: f64 = 0.0
+    let ring = if num(s, "room") > 0.0 { 200.0 } else { 0.0 }
+    for one in all {
+        let voice = word(one, "voice")
+        let p = filled(one, book.fields("layer", voice))
+        let (db, late, shine) = (rng.range_f64(-1.0, 1.0), rng.range_f64(0.0, 1.0), rng.range_f64(-1.0, 1.0))
+        let start = num(p, "at")
+        let gain = num(p, "gain")
+        if !first {
+            start += late * num(vary, "time")
+            gain += db * num(vary, "gain")
+            if !at(p, "bright").is_null() { p = merged(p, obj().put("bright", std.json.Value.from_f64((num(p, "bright") + shine * num(vary, "bright")).max(0.0).min(1.0))).done()) }
+        }
+        end = end.max(start + num(p, "ms") + (if scored(book, voice) { 500.0 } else { 20.0 }) + ring)
+        plans.push((p, start, gain))
+    }
+    let length = if num(s, "seconds") > 0.0 { num(s, "seconds") * 1000.0 } else { end.max(1.0) }
+    let out: Vec<Stem> = []
+    for i in 0..plans.len() {
+        let (p, start, gain) = plans[i]
+        let from = nothing(ms(length))
+        from.rng = seed_of(seed, take, i + 1)
+        if scored(book, word(p, "voice")) {
+            let sc = audio.Score.new(audio.Groove.straight(120.0).with_seed(from.rng), audio.Key.minor(0), ms(length))
+            sc.sidechain_pump_db(0.0)
+            let midi = 69.0 + 12.0 * std.f64.log2(hz_of(at(p, "hz")) * bend / 440.0)
+            note(mut sc, p, ms(start), ms(num(p, "ms")), if at(p, "hz").is_null() { 12.0 * std.f64.log2(bend) } else { midi }, 0.8, part(p, "pan"), from.rng)
+            from.mix_buffer(sc.bounce_raw(audio.KitBank.empty()), 0, gain.to_f32())
+        } else { strike(mut from, p, ms(start), bend, gain_of(gain)) }
+        out.push(Stem { name: word(p, "id"), buf: audio.sfx.Track.to_buffer(move from) })
+    }
+    out
+}
+
+/// The voices of audio.sfx, which draw straight into a track.
+priv fn strike(mut t: audio.sfx.Track, p: std.json.Value, start: u64, bend: f64, gain: f64) {
+    let (hz, to, long, pan) = (hz_of(at(p, "hz")) * bend, hz_of(at(p, "to")) * bend, num(p, "ms"), part(p, "pan"))
+    let material: audio.sfx.ModalMaterial = match word(p, "material") { m if m == "glass" => .Glass, m if m == "metal" => .Metal, m if m == "bell" => .Bell, m if m == "felt" => .Felt, _ => .Wood }
+    match word(p, "voice") {
+        v if v == "strike" => t.strike(start, material, hz, long, num(p, "bright"), pan, gain * 0.5)
+        v if v == "tap" => t.tap(start, hz, to / hz, long, num(p, "click"), pan, gain)
+        v if v == "sub" => t.sub_lock(start, hz, to, long, gain)
+        v if v == "chime" => t.chime(start, hz, long, num(p, "shine"), pan, gain)
+        v if v == "tone" => t.glide_tone(start, long, hz, to, pan, pan, gain)
+        v if v == "air" => t.sweep(start, long, hz, to, num(p, "q"), pan, if at(p, "pan_to").is_null() { pan } else { part(p, "pan_to") }, gain)
+        v if v == "scrape" => t.friction(start, long, hz, to, pan, pan, gain)
+        v if v == "brush" => t.brush(start, long, hz, pan, gain)
+        _ => t.clack(start, whole(p, "count", 1).to_u32(), long, pan, gain * 0.5)
+    }
+}
+
+/// One note of a voice of the score engine. `midi` is the pitch, or for drums how far to tune them.
+priv fn note(mut sc: audio.Score, p: std.json.Value, at_ns: u64, dur_ns: u64, midi: f64, vel: f32, pan: f32, seed: u64) {
+    let m = midi.to_f32()
+    match word(p, "voice") {
+        v if v == "chip" => {
+            let arp = items(at(p, "arp"))
+            let slide = part(p, "slide_ms")
+            sc.chip_note(audio.ChipSpec {
+                at_ns, dur_ns, midi: m, vel, pan, seed: .Some(seed)
+                wave: match word(p, "wave") { w if w == "triangle" => .Triangle, w if w == "noise" => .Noise, w if w == "metallic" => .NoiseMetallic, _ => .Pulse }
+                duty: match whole(p, "duty", 25) { 12 => .Duty12, 50 => .Duty50, 75 => .Duty75, _ => .Duty25 }
+                arp_hz: if arp.len() == 0 { 0.0 } else { part(p, "arp_hz") }
+                st1: if arp.len() > 0 { (arp[0].as_f64() ?? 0.0).to_f32() } else { 0.0 }
+                st2: if arp.len() > 1 { (arp[1].as_f64() ?? 0.0).to_f32() } else { 0.0 }
+                attack_ms: part(p, "attack"), decay_ms: part(p, "decay"), sustain: part(p, "sustain"), release_ms: part(p, "release"), room: part(p, "room")
+                glide_st: part(p, "slide"), glide_ms: if slide > 0.0 { slide } else { (dur_ns.to_f64() / 1000000.0).to_f32() }
+            })
+        }
+        v if v == "string" => sc.string_pluck(audio.PluckSpec { at_ns, midi: m, vel, pan, damping: part(p, "damping"), bright: part(p, "bright"), pick_pos: part(p, "pick"), room: part(p, "room"), seed: .Some(seed) })
+        v if v == "glass" => sc.glass(audio.GlassSpec { rack: audio.Rack.glass_fm_pluck().warm(part(p, "warm")).bright(part(p, "bright")).room(part(p, "room")), at_ns, midi: m, vel, pan, attack_ms: part(p, "attack"), decay_mul: part(p, "decay"), detune_cents: part(p, "detune") })
+        v if v == "mallet" => sc.modal_hit(audio.ModalSpec {
+            at_ns, midi: m, vel, pan, tight: part(p, "tight"), bright: part(p, "bright"), room: part(p, "room"), seed: .Some(seed)
+            material: match word(p, "material") { w if w == "glass" => .Glass, w if w == "metal" => .Metal, w if w == "membrane" => .Membrane, w if w == "bell" => .Bell, _ => .Wood }
+        })
+        v if v == "choir" => sc.vocal_note(audio.VocalSpec {
+            at_ns, dur_ns, midi: m, vel, pan, vowel: vowel(word(p, "vowel")), vowel_end: vowel(if at(p, "vowel_to").is_null() { word(p, "vowel") } else { word(p, "vowel_to") })
+            attack_ms: part(p, "attack"), release_ms: part(p, "release"), breath: part(p, "breath"), bright: part(p, "bright"), vibrato_cents: part(p, "vibrato"), room: part(p, "room"), seed: .Some(seed)
+        })
+        v if v == "bass" => sc.bass_note_ns(audio.Rack.warm_analog_sub().warm(part(p, "warm")).grit(part(p, "grit")).bright(part(p, "bright")), at_ns, dur_ns, m, vel, part(p, "glide"))
+        v if v == "reese" => sc.reese_note(audio.ReeseSpec { rack: audio.Rack.warm_analog_sub().room(part(p, "room")), at_ns, dur_ns, midi: m, vel, glide_ms: part(p, "glide"), dive_oct: part(p, "dive") })
+        v if v == "horn" => sc.braam(audio.BraamSpec { at_ns, dur_ns, midi: m, vel, swell_ms: part(p, "swell"), grit: part(p, "grit"), dissonant_st: part(p, "rub"), room: part(p, "room") })
+        v if v == "boom" => sc.boom(audio.BoomSpec { at_ns, midi: m, vel, decay_ms: if at(p, "ms").is_null() { 700.0 } else { part(p, "ms") }, punch: part(p, "punch"), grit: part(p, "grit"), room: part(p, "room") })
+        _ => sc.drum_hit(audio.DrumSpec {
+            rack: audio.Rack.braun_kit().tight(part(p, "tight")).warm(part(p, "warm")).grit(part(p, "grit")).punch(part(p, "punch")).bright(part(p, "bright")).room(part(p, "room")), at_ns, vel, pan: .Some(pan), pitch_st: m + part(p, "tune")
+            role: match word(p, "role") { r if r == "hat" => .ClosedHat, r if r == "open_hat" => .OpenHat, r if r == "rim" => .Rim, r if r == "clap" => .Clap, _ => .Kick }
+        })
+    }
+}
+priv fn vowel(v: str) -> audio.Vowel { match v { x if x == "e" => .E, x if x == "i" => .I, x if x == "o" => .O, x if x == "u" => .U, _ => .A } }
+
+/// Cuts what is 66 dB below the loudest sample at the end.
+priv fn trim(mut buf: audio.Buffer) {
+    let top: f32 = 0.0
+    for x in buf.samples { top = top.max(x.abs()) }
+    let n = buf.samples.len()
+    while n > 960 && buf.samples[n - 1].abs() < top * 0.0005 && buf.samples[n - 2].abs() < top * 0.0005 { n -= 2 }
+    buf.samples.truncate(n)
+}
+/// Half a millisecond in and five out, so that neither end can click.
+priv fn ease(mut buf: audio.Buffer) {
+    let n = buf.frames()
+    let (a, b) = (std.num.min(n, 24), std.num.min(n, 240))
+    for i in 0..a { let g = i.to_f32() / a.to_f32(); buf.samples[i * 2] *= g; buf.samples[i * 2 + 1] *= g }
+    for i in 0..b { let g = i.to_f32() / b.to_f32(); let k = (n - 1 - i) * 2; buf.samples[k] *= g; buf.samples[k + 1] *= g }
+}
+
+/// Puts every note of a piece on the timeline.
+priv fn arrange(m: std.json.Value, book: Book) -> audio.Score {
+    let grid = audio.BeatGrid { bpm: num(m, "bpm"), beats_per_bar: whole(m, "beats", 4).to_u32() }
+    let groove = audio.Groove { grid, swing_pct: part(m, "swing"), humanize_ms: part(m, "humanize"), seed: seed_of(whole(m, "seed", 1), 0, 0) }
+    let root: u8 = match word(m, "key") {
+        k if k == "C#" || k == "Db" => 1, k if k == "D" => 2, k if k == "D#" || k == "Eb" => 3, k if k == "E" => 4, k if k == "F" => 5, k if k == "F#" || k == "Gb" => 6
+        k if k == "G" => 7, k if k == "G#" || k == "Ab" => 8, k if k == "A" => 9, k if k == "A#" || k == "Bb" => 10, k if k == "B" => 11, _ => 0
+    }
+    let key = audio.Key { root_pc: root, scale: match word(m, "scale") {
+        k if k == "major" => .Major, k if k == "dorian" => .Dorian, k if k == "pentatonic" => .Pentatonic, k if k == "phrygian" => .Phrygian
+        k if k == "locrian" => .Locrian, k if k == "harmonic_minor" => .HarmonicMinor, k if k == "diminished" => .Diminished, _ => .Minor
+    } }
+    let bars = whole(m, "bars", 4)
+    let tail = ms(num(m, "tail") * 1000.0)
+    let sc = audio.Score.new(groove, key, grid.bars_ns(bars.to_u32()) + tail)
+    sc.sidechain_pump_db(part(m, "pump"))
+    sc.master_target(part(m, "lufs"), part(m, "peak"))
+    if num(m, "space") > 0.0 { sc.space(part(m, "space"), 18.0, 0.5, 1.0) }
+    let bar = whole(m, "beats", 4) * 4
+    let tracks = items(at(m, "tracks"))
+    for k in 0..tracks.len() {
+        let t = filled(tracks[k], book.fields("track", word(tracks[k], "voice")))
+        let (steps, vels, drum) = (bare(word(t, "steps")), bare(word(t, "vels")), word(t, "voice") == "drum")
+        let last = if whole(t, "to", 0) == 0 { bars } else { std.num.min(whole(t, "to", 0), bars) }
+        let from = (whole(t, "from", 1) - 1) * bar
+        let to = last * bar
+        let stack: Vec<i32> = match word(t, "chord") { c if c == "power" => [0, 4], c if c == "triad" => [0, 2, 4], c if c == "open" => [0, 4, 9], _ => [0] }
+        for i in from..to {
+            let n = i - from
+            let c = steps.byte(n % steps.len())
+            let quiet = if vels.len() == 0 { '.' } else { vels.byte(n % vels.len()) }
+            let .Some(cell) = audio.parse_cell(c, quiet, if drum { audio.step_default_vel(c) } else { 0.8 }) else { continue }
+            if !cell.hit { continue }
+            let hold: u64 = 1
+            while i + hold < to && steps.byte((n + hold) % steps.len()) == '~' { hold += 1 }
+            let start = groove.step_time_ns(i.to_u32(), k.to_u32() + 1)
+            let long = ((hold * grid.step_ns()).to_f64() * num(t, "length")).to_u64()
+            for j in 0..(if drum { 1 } else { stack.len() }) {
+                let midi = if drum { 0.0 } else { key.degree_midi(cell.degree.to_i32() + stack[j], whole(t, "octave", 4).to_i32()).to_f64() }
+                let level = (cell.vel.to_f64() * gain_of(num(t, "gain")) * (if stack.len() > 1 && !drum { 0.7 } else { 1.0 })).to_f32()
+                let spread = if stack.len() > 1 && !drum { (j.to_f32() - 0.5 * (stack.len() - 1).to_f32()) * 0.3 } else { 0.0 }
+                note(mut sc, t, start, long, midi, level, part(t, "pan") + spread, seed_of(groove.seed, k, i * 8 + j))
+            }
+        }
+    }
+    sc
+}
+pub fn play_music(v: std.json.Value, book: Book) -> Clip {
+    let m = filled(v, book.fields("music", ""))
+    let sc = arrange(m, book)
+    let looped = at(m, "loop").as_bool() ?? true
+    let kit = audio.KitBank.empty()
+    let buf = if looped {
+        let tail = ms(num(m, "tail") * 1000.0)
+        sc.bounce_loop(kit, audio.LoopSpec { loop_ns: .Some(sc.dur_ns - tail), tail_ns: tail })
+    } else { sc.bounce(kit) }
+    Clip { id: word(m, "id"), take: 1, takes: 1, music: true, looped, mono: false, buf, aim: Aim { lufs: .Some(part(m, "lufs")), peak: part(m, "peak") } }
+}
+
+/// The groups that a sound or piece is mixed from, before loudness and limiter. Added up they give that mix.
+pub fn stems(v: std.json.Value, take: u64, music: bool, book: Book) -> Vec<Stem> {
+    if !music { return layers(filled(v, book.fields("sound", "")), take, book) }
+    let m = filled(v, book.fields("music", ""))
+    let sc = arrange(m, book)
+    let looped = at(m, "loop").as_bool() ?? true
+    let body = audio.ns_to_frame(sc.dur_ns - ms(num(m, "tail") * 1000.0), audio.SR)
+    let out: Vec<Stem> = []
+    for s in move sc.bounce_stems(audio.KitBank.empty()) {
+        let buf = move s.audio
+        if looped {
+            for i in body * 2..buf.samples.len() { buf.samples[i % (body * 2)] += buf.samples[i] }
+            buf.samples.truncate(body * 2)
+        }
+        out.push(Stem { name: s.name.clone(), buf })
+    }
+    out
+}

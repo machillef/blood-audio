@@ -1,0 +1,79 @@
+/// The JavaScript that export puts next to the files.
+namespace blood_audio
+
+pub const PLAYER: str = r#"// Plays a folder written by blood-audio export. No dependencies, any browser with WebAudio.
+//
+//   import { loadBank } from "./audio/blood-audio.js";
+//   const bank = await loadBank("./audio/");
+//   button.onclick = async () => { await bank.resume(); bank.play("step"); bank.music("theme"); };
+//
+// Browsers stay silent until resume() runs inside a click or key press.
+
+export async function loadBank(base, { context = new AudioContext(), output = context.destination } = {}) {
+  const root = base.endsWith("/") ? base : base + "/";
+  const get = async (name) => {
+    const answer = await fetch(root + name);
+    if (!answer.ok) throw new Error(`blood-audio: cannot load ${root + name} (${answer.status})`);
+    return answer;
+  };
+  const manifest = await (await get("manifest.json")).json();
+  const load = async (entries) =>
+    new Map(await Promise.all(Object.entries(entries).map(async ([id, entry]) =>
+      [id, { ...entry, last: -1, buffers: await Promise.all(entry.files.map(async (f) => context.decodeAudioData(await (await get(f.file)).arrayBuffer()))) }])));
+  const [sounds, pieces] = await Promise.all([load(manifest.sounds), load(manifest.music)]);
+  let current = null;
+
+  function start(buffer, { volume = 1, rate = 1, pan = 0, loop = false, when = 0, fade = 0, to = output } = {}) {
+    const at = Math.max(when, context.currentTime);
+    const source = new AudioBufferSourceNode(context, { buffer, loop, playbackRate: rate });
+    const gain = new GainNode(context, { gain: fade ? 0 : volume });
+    if (fade) gain.gain.setValueAtTime(0, at).linearRampToValueAtTime(volume, at + fade);
+    const last = pan ? source.connect(new StereoPannerNode(context, { pan })) : source;
+    last.connect(gain).connect(to);
+    source.start(at);
+    return {
+      source,
+      gain: gain.gain,
+      stop(seconds = 0.02) {
+        const now = context.currentTime;
+        gain.gain.cancelScheduledValues(now);
+        gain.gain.setValueAtTime(gain.gain.value, now);
+        gain.gain.linearRampToValueAtTime(0, now + seconds);
+        source.stop(now + seconds);
+      },
+    };
+  }
+  const find = (map, id) => {
+    const found = map.get(id);
+    if (!found) throw new Error(`blood-audio: there is no "${id}" in ${manifest.name}`);
+    return found;
+  };
+
+  return {
+    manifest,
+    context,
+    resume: () => context.resume(),
+    /** Plays a variation of a sound, never the same twice in a row. Options: volume, rate, pan, when, to (a node), variation. */
+    play(id, { variation, ...options } = {}) {
+      const sound = find(sounds, id);
+      const n = sound.buffers.length;
+      let pick = variation === undefined ? Math.floor(Math.random() * n) : variation - 1;
+      if (variation === undefined && n > 1 && pick === sound.last) pick = (pick + 1) % n;
+      if (!sound.buffers[pick]) throw new Error(`blood-audio: "${id}" has no variation ${variation}`);
+      sound.last = pick;
+      return start(sound.buffers[pick], options);
+    },
+    /** Starts a piece and fades out the one before. Loops if it was made to loop. */
+    music(id, { fade = 0.5, ...options } = {}) {
+      const piece = find(pieces, id);
+      current?.stop(fade || 0.02);
+      current = start(piece.buffers[0], { loop: piece.loop, fade, ...options });
+      return current;
+    },
+    stopMusic(seconds = 0.5) {
+      current?.stop(seconds);
+      current = null;
+    },
+  };
+}
+"#

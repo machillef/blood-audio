@@ -1,0 +1,109 @@
+/// What a finished clip measures and what is wrong with it.
+namespace blood_audio
+
+pub struct Finding { pub level: str, pub code: str, pub clip: str, pub says: str, pub hint: str }
+pub fn Finding.json(f: Finding) -> std.json.Value { obj().put("level", text(f.level)).put("code", text(f.code)).put("clip", text(f.clip)).put("says", text(f.says)).put("hint", text(f.hint)).done() }
+
+pub const CODES: str = "silent, dead_channel, clipped, true_peak, click, seam, too_quiet, too_loud, dc_offset, cancels, late_start, dead_tail, cut_off, boomy, muddy, harsh"
+
+pub struct Report { pub qa: audio.QaReport, pub jump: f32, pub near: f32, pub start_ms: f32, pub tail_ms: f32, pub findings: Vec<Finding> }
+
+/// The largest step from one sample to the next in either channel, over frames `from..to`, wrapping around the end.
+priv fn steepest(buf: audio.Buffer, from: u64, to: u64) -> f32 {
+    let n = buf.frames()
+    let out: f32 = 0.0
+    for i in from..to { for c in 0u64..2 { out = out.max((buf.samples[((i + 1) % n) * 2 + c] - buf.samples[(i % n) * 2 + c]).abs()) } }
+    out
+}
+
+priv fn add_finding(mut all: Vec<Finding>, c: Clip, allow: Vec<str>, level: str, code: str, says: str, hint: str) {
+    if !allow.contains(code) { all.push(Finding { level: level.clone(), code: code.clone(), clip: c.label(), says: says.clone(), hint: hint.clone() }) }
+}
+priv fn level_at(b: audio.Buffer, i: u64) -> f32 { b.samples[i * 2].abs().max(b.samples[i * 2 + 1].abs()) }
+
+pub fn examine(c: Clip, allow: Vec<str>) -> Report {
+    let n = c.buf.frames()
+    let rate = std.num.max(c.buf.sample_rate, 1).to_f32()
+    let qa = audio.analyze_qa(c.buf, c.aim.lufs ?? 0.0, 1.5, c.aim.peak)
+    if n > 0 {
+        let loudness = audio.measure_lufs(padded(c.buf).samples, c.buf.sample_rate)
+        qa.integrated_lufs = loudness.integrated_lufs
+        qa.max_momentary_lufs = loudness.max_momentary_lufs
+    }
+    // A clipped 16-bit file stops one step short of 1 on the positive side.
+    qa.clipped_samples = [x for x in c.buf.samples if x.abs() >= 0.99996].len()
+    let (left, right, top) = (0.0f32, 0.0f32, 0.0f32)
+    for i in 0..n { left = left.max(c.buf.samples[i * 2].abs()); right = right.max(c.buf.samples[i * 2 + 1].abs()) }
+    top = left.max(right)
+    let first = for i in 0..n { if level_at(c.buf, i) > top * 0.001 { break i } } else { n }
+    let last = for i in 0..n { if level_at(c.buf, n - 1 - i) > top * 0.001 { break i } } else { n }
+    let (start_ms, tail_ms) = (first.to_f32() * 1000.0 / rate, last.to_f32() * 1000.0 / rate)
+    // The wrap may be as steep as the music around it, but not much steeper.
+    let span = std.num.min(n / 2, (rate * 0.005).to_u64())
+    let jump = if n < 2 { 0.0 } else { c.buf.seam_delta() }
+    let near = if n < 4 { 0.0 } else { steepest(c.buf, n - 1 - span, n - 1).max(steepest(c.buf, 0, span)) }
+    let found: Vec<Finding> = []
+    let peak = qa.true_peak_dbtp
+    if n == 0 || top < 0.0001 {
+        add_finding(mut found, c, allow, "error", "silent", "nothing can be heard", "Check gain, at and seconds.")
+        return Report { qa, jump, near, start_ms: 0.0, tail_ms: 0.0, findings: found }
+    }
+    if left < top * 0.001 || right < top * 0.001 { add_finding(mut found, c, allow, "error", "dead_channel", "the ${if left < right { "left" } else { "right" }} channel is silent", "Bring pan closer to 0.") }
+    if qa.clipped_samples > 0 { add_finding(mut found, c, allow, "error", "clipped", "${qa.clipped_samples} samples are at or over full scale", "Lower the level before the file is written.") }
+    // Allow for the rounding of a 16-bit file.
+    if peak > c.aim.peak + 0.05 { add_finding(mut found, c, allow, "error", "true_peak", "the true peak is ${fixed(peak, 1)} dBTP, over ${fixed(c.aim.peak, 1)}", "Players and encoders may clip it. Lower lufs or the level.") }
+    if qa.click_count > 0 { add_finding(mut found, c, allow, "error", "click", "${qa.click_count} sudden jumps in the wave", "Look with visualize. A longer attack or release softens an edge.") }
+    if c.looped && (c.buf.stitched_wrap_clicks() > 0 || (jump > 0.02 && jump > near * 2.0)) { add_finding(mut found, c, allow, "error", "seam", "the wave jumps by ${fixed(jump, 3)} where it loops", "Render it with loop true, and give the ring-out a longer tail.") }
+    if c.aim.lufs is .Some(aim) {
+        let off = qa.integrated_lufs - aim
+        if off < -1.5 { add_finding(mut found, c, allow, "warning", "too_quiet", "${fixed(qa.integrated_lufs, 1)} LUFS, ${fixed(-off, 1)} under the ${fixed(aim, 1)} asked for", "Its peaks are in the way. Lower lufs, or add a body that rings longer.") }
+        if off > 1.5 { add_finding(mut found, c, allow, "warning", "too_loud", "${fixed(qa.integrated_lufs, 1)} LUFS, ${fixed(off, 1)} over the ${fixed(aim, 1)} asked for", "Lower its level.") }
+    }
+    if qa.dc_offset > 0.005 { add_finding(mut found, c, allow, "warning", "dc_offset", "the wave sits ${fixed(qa.dc_offset, 3)} off the centre", "A pulse with duty 50, or a longer low note, evens out.") }
+    if !c.mono && qa.stereo_correlation < -0.2 { add_finding(mut found, c, allow, "warning", "cancels", "left and right work against each other (correlation ${fixed(qa.stereo_correlation, 2)})", "It gets thin on one speaker. Pan less or detune less.") }
+    if !c.music && start_ms > 30.0 { add_finding(mut found, c, allow, "warning", "late_start", "it starts after ${fixed(start_ms, 0)} ms", "A game effect should answer at once. Lower at.") }
+    if !c.looped && tail_ms > 250.0 && tail_ms > 0.3 * qa.duration_ms.to_f32() { add_finding(mut found, c, allow, "warning", "dead_tail", "the last ${fixed(tail_ms, 0)} ms are silent", "Set seconds to 0 or shorter.") }
+    let end = level_at(c.buf, n - 1)
+    if !c.looped && end > 0.02 { add_finding(mut found, c, allow, "warning", "cut_off", "it stops at ${fixed(end, 2)} instead of 0", "Fade it out or give it more time.") }
+    // One band drowning the rest. Bands are RMS levels in dBFS.
+    let (sub, low, mid, high) = (qa.sub_db, qa.low_db, qa.mid_db, qa.high_db)
+    if sub > low.max(mid) + 12.0 { add_finding(mut found, c, allow, "warning", "boomy", "most of it is below 80 Hz (${fixed(sub - low.max(mid), 0)} dB over the rest)", "Small speakers will not play it. Add a layer above 200 Hz.") }
+    if low > mid.max(high) + 14.0 { add_finding(mut found, c, allow, "warning", "muddy", "80 to 250 Hz is ${fixed(low - mid.max(high), 0)} dB over everything above", "Lower the bass, or add a brighter layer.") }
+    if high > mid.max(low) + 9.0 { add_finding(mut found, c, allow, "warning", "harsh", "4 kHz and up is ${fixed(high - mid.max(low), 0)} dB over the rest", "Lower bright, or add body.") }
+    Report { qa, jump, near, start_ms, tail_ms, findings: found }
+}
+
+/// A number with this many decimals.
+pub fn fixed(x: f32, places: u32) -> str {
+    if !(x - x == 0.0) { return "?" }
+    let by = std.f64.pow(10.0, places.to_f64())
+    let whole = (x.to_f64().abs() * by + 0.5).to_u64()
+    let unit = by.to_u64()
+    let sign = if x < 0.0 && whole > 0 { "-" } else { "" }
+    let out = "$sign${whole / unit}"
+    if places > 0 {
+        let rest = "${whole % unit}"
+        out.push(".")
+        for _ in rest.len()..places.to_u64() { out.push("0") }
+        out.push(rest)
+    }
+    out
+}
+priv fn near2(x: f32) -> std.json.Value { if !(x - x == 0.0) { .Null } else { exact((x * 100.0).round() / 100.0) } }
+
+/// The measurements of a clip as every command reports them.
+pub fn Report.json(r: Report, c: Clip) -> std.json.Value {
+    let q = r.qa
+    let o = obj().put("clip", text(c.label())).put("seconds", about(c.buf.frames().to_f32() / std.num.max(c.buf.sample_rate, 1).to_f32())).put("sample_rate", count(c.buf.sample_rate.to_u64())).put("channels", count(if c.mono { 1 } else { 2 }))
+        .put("lufs", near2(q.integrated_lufs)).put("loudest_moment", near2(q.max_momentary_lufs)).put("loudness_range", near2(q.lra_lu)).put("true_peak", near2(q.true_peak_dbtp)).put("crest", near2(q.crest_factor_db))
+        .put("bands", obj().put("sub", near2(q.sub_db)).put("low", near2(q.low_db)).put("mid", near2(q.mid_db)).put("high", near2(q.high_db)).done())
+        .put("correlation", near2(q.stereo_correlation)).put("dc_offset", about(q.dc_offset)).put("clicks", count(q.click_count)).put("clipped", count(q.clipped_samples))
+        .put("start_ms", near2(r.start_ms)).put("silent_tail_ms", near2(r.tail_ms))
+    if c.looped { o = (move o).put("seam", obj().put("jump", about(r.jump)).put("steepest_near", about(r.near)).done()) }
+    (move o).done()
+}
+/// Counts and lists findings.
+pub fn tally(move o: Obj, found: [Finding]) -> Obj {
+    let errors = [f.code.clone() for f in found if f.level == "error"].len()
+    (move o).put("passed", flag(errors == 0)).put("errors", count(errors)).put("warnings", count(found.len() - errors))
+}
