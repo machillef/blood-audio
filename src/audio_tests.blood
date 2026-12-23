@@ -54,6 +54,45 @@ test "stems add up to the mix that goes to the master" {
     assert std.text.join([g.name.clone() for g in groups], " ").contains("chip")
 }
 
+test "every voice that takes pan moves, and the others refuse it" {
+    let book = Book.new()
+    let still: Vec<str> = []
+    for p in book.parts {
+        if p.place == "" { continue }
+        if !(for f in book.fields("layer", p.name) { if f.name == "pan" { break true } } else { false }) { still.push(p.name.clone()); continue }
+        let b = layers(js("{\"id\":\"v\",\"layers\":[{\"voice\":\"${p.name}\",\"pan\":0.9}]}"), 1, book)[0].buf
+        let (left, right) = (0.0f64, 0.0f64)
+        for i in 0..b.frames() { left += (b.samples[i * 2] * b.samples[i * 2]).to_f64(); right += (b.samples[i * 2 + 1] * b.samples[i * 2 + 1]).to_f64() }
+        if !(right > left * 1.5) { std.test.fail_msg("${p.name}: left $left, right $right") }
+    }
+    assert std.text.join(still, " ") == "sub bass reese horn boom"
+}
+
+test "stems of a loop add up to the mix, with the ring-out folded in" {
+    let book = Book.new()
+    // The ring-out is cut while the notes still sound, so its fade matters.
+    let m = js("{\"id\":\"m\",\"bars\":1,\"tail\":0.4,\"lufs\":-24,\"tracks\":[{\"voice\":\"glass\",\"steps\":\"1.3.5.3.1.3.5.8.\",\"room\":0.8},{\"voice\":\"choir\",\"release\":2000,\"steps\":\"........5~~~~~~~\"}]}")
+    let sum = audio.Buffer.silent(48000, 96000)
+    for g in stems(m, 1, true, book) { for i in 0..sum.samples.len() { sum.samples[i] += g.buf.samples[i] } }
+    let spec = audio.LoopSpec {}
+    let again = audio.master_loop(sum, -24.0, -1.5, spec.preroll_ms)
+    let mix = play_music(m, book).buf
+    let off: f32 = 0.0
+    for i in 0..mix.samples.len() { off = off.max((mix.samples[i] - again.samples[i]).abs()) }
+    if off > 0.0005 { std.test.fail_msg("the stems are $off away from the mix") }
+}
+
+test "a mono file is as loud as it sounds from two speakers" {
+    // 997 Hz at -20 dBFS on both channels is -20 LUFS by definition of the scale.
+    let c = raw_clip(move wave_of(96000, 1994.0, 0.1), false)
+    let two = examine(c, []).qa.integrated_lufs
+    c.mono = true
+    assert (two + 20.0).abs() < 0.1 && examine(c, []).qa.integrated_lufs == two
+    let s = "{\"id\":\"s\",\"lufs\":-24,\"layers\":[{\"voice\":\"chime\",\"ms\":600}]"
+    let (wide_one, narrow) = (play_sound(js("$s}"), 1, Book.new()), play_sound(js("$s,\"channels\":1}"), 1, Book.new()))
+    assert narrow.mono && (examine(wide_one, []).qa.integrated_lufs - examine(narrow, []).qa.integrated_lufs).abs() < 0.1
+}
+
 test "a loop has its exact length and no seam, and a cut one is caught" {
     let book = Book.new()
     let c = play_music(js("{\"id\":\"m\",\"bpm\":120,\"bars\":2,\"humanize\":4,\"swing\":60,\"tracks\":[{\"voice\":\"string\",\"steps\":\"1.3.5.8~~~5.3.1.\"},{\"voice\":\"bass\",\"octave\":2,\"steps\":\"1~~~~~~~\"}]}"), book)
@@ -109,6 +148,17 @@ test "the picture shows where the sound is" {
     let (tone, rest) = (brightest(shot, 300), brightest(shot, 1000))
     assert tone.1 > 400 && tone.0 > 380 && tone.0 < 450 && rest.1 < 200
     assert draw("t", [raw_clip(move wave_of(480, 1.0, 0.1), true), raw_clip(move [], false)], [examine(raw_clip(move wave_of(480, 1.0, 0.1), true), []), examine(raw_clip(move [], false), [])], 640).w == 640
+}
+test "one lane for equal channels, two for others, and opposite ones stay visible" {
+    let plain = wave_of(48000, 1000.0, 0.5)
+    let (panned, against) = (plain.clone(), plain.clone())
+    for i in 0u64..48000 { panned[i * 2] *= 0.3; against[i * 2] = -against[i * 2] }
+    let (one, two, three) = (raw_clip(move plain, false), raw_clip(move panned, false), raw_clip(move against, false))
+    // Panned mono correlates fully, and still has two different channels.
+    assert examine(two, []).qa.stereo_correlation > 0.9999
+    assert lanes_of(one) == 1 && lanes_of(two) == 2 && lanes_of(three) == 2
+    let (a, b) = (brightest(draw("t", [one.clone()], [examine(one, [])], 1280), 300), brightest(draw("t", [three.clone()], [examine(three, [])], 1280), 300))
+    assert a.1 > 400 && a.1 == b.1 && std.num.max(a.0, b.0) - std.num.min(a.0, b.0) <= 1
 }
 /// The brightest row in the lower part of a column, and how bright.
 fn brightest(shot: image.Image, x: u64) -> (u64, u64) {

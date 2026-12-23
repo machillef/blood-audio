@@ -143,6 +143,29 @@ class Program(unittest.TestCase):
         guide = subprocess.run([PROGRAM, "guide"], capture_output=True, text=True).stdout
         self.assertEqual(guide, mcp([("guide", {})])[0]["content"][0]["text"])
 
+    def test_guide_refuses_what_it_does_not_take(self):
+        for args in (("guide", "--bogus", "x"), ("guide", "stray")):
+            self.assertEqual(cli(*args, ok=False)["error"]["code"], "bad_argument")
+        self.assertTrue(mcp([("guide", {"bogus": "x"})])[0]["isError"])
+
+    def test_no_name_leads_out_of_the_folder(self):
+        for part, voice in (("sounds", {"layers": [{"id": "x/../../victim", "voice": "tap"}]}), ("music", {"bars": 1, "tracks": [{"id": "x/../../victim", "voice": "chip", "steps": "1..."}]})):
+            self.file.write_text(json.dumps({part: [{"id": "a", **voice}]}))
+            self.assertEqual(cli("render", self.file, "--stems", "--out", self.dir / "deep" / "w", ok=False)["error"]["code"], "bad_value")
+        self.assertEqual([p.name for p in self.dir.rglob("*")], ["g.json"])
+
+    def test_play_refuses_long_sounds_before_it_copies_them(self):
+        long = self.dir / "long.wav"
+        with wave.open(str(long), "wb") as w:
+            w.setnchannels(1), w.setsampwidth(2), w.setframerate(48000), w.writeframes(bytes(2 * 48000 * 31))
+        with subprocess.Popen([PROGRAM, "play", long, "--times", "20"], stdout=subprocess.PIPE, env={**os.environ, "PATH": ""}) as p:
+            error = json.loads(p.stdout.read())["error"]
+            _, status, use = os.wait4(p.pid, 0)
+            p.returncode = os.waitstatus_to_exitcode(status)
+        self.assertEqual((p.returncode, error["code"]), (1, "bad_argument"))
+        self.assertIn("620 seconds", error["says"])
+        self.assertLess(use.ru_maxrss, 150_000)  # 20 copies would be 240 MB on their own
+
     def test_same_project_same_bytes_and_every_take_differs(self):
         self.start()
         a, b = (cli("render", self.file, "--out", self.dir / d)["files"] for d in "ab")

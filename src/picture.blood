@@ -87,13 +87,13 @@ priv fn time_axis(mut c: Canvas, a: Box, seconds: f64) {
         t += step
     }
 }
-/// Lowest and highest sample for each column of `b`, with the average level inside. One lane for each channel that differs.
+/// One lane if both channels are the same, else two.
+fn lanes_of(clip: Clip) -> i64 { if clip.mono || (for i in 0..clip.buf.frames() { if clip.buf.samples[i * 2] != clip.buf.samples[i * 2 + 1] { break false } } else { true }) { 1 } else { 2 } }
+/// Lowest and highest sample for each column of `b`, with the average level inside.
 /// The box is as high as `zoom` halvings of full scale.
-priv fn wave(mut c: Canvas, clip: Clip, b: Box, from: u64, to: u64, zoom: u64) {
+priv fn wave(mut c: Canvas, clip: Clip, b: Box, from: u64, to: u64, zoom: u64, lanes: i64) {
     let grow = std.f64.pow(2.0, zoom.to_f64()).to_f32()
     c.fill(b, PANEL)
-    let same = clip.mono || (for i in 0..clip.buf.frames() { if clip.buf.samples[i * 2] != clip.buf.samples[i * 2 + 1] { break false } } else { true })
-    let lanes = if same { 1 } else { 2 }
     let tall = b.h / lanes
     let frames = to - from
     for lane in 0..lanes {
@@ -124,7 +124,7 @@ priv fn wave(mut c: Canvas, clip: Clip, b: Box, from: u64, to: u64, zoom: u64) {
 
 const LOW_HZ: f64 = 40.0
 const HIGH_HZ: f64 = 20000.0
-/// Levels from -80 to -10 dBFS over time, with pitch on a log scale.
+/// Levels from -80 to -10 dBFS over time, with pitch on a log scale. The channels add up as power, so opposite ones do not cancel.
 priv fn spectrogram(mut c: Canvas, clip: Clip, b: Box) {
     let n = clip.buf.frames()
     let rate = std.num.max(clip.buf.sample_rate, 1).to_f64()
@@ -140,11 +140,13 @@ priv fn spectrogram(mut c: Canvas, clip: Clip, b: Box) {
         for i in 0..size {
             let k = mid - (span / 2).to_i64() + i.to_i64()
             let inside = i < span && (clip.looped || (k >= 0 && k < n.to_i64()))
-            re[i] = if inside { let f = ((k + n.to_i64() * 8192) % n.to_i64()).to_u64(); (clip.buf.samples[f * 2] + clip.buf.samples[f * 2 + 1]) * 0.5 * win[i] } else { 0.0 }
-            im[i] = 0.0
+            let f = ((k + n.to_i64() * 8192) % n.to_i64()).to_u64()
+            re[i] = if inside { clip.buf.samples[f * 2] * win[i] } else { 0.0 }
+            im[i] = if inside { clip.buf.samples[f * 2 + 1] * win[i] } else { 0.0 }
         }
         audio.fft_radix2_inplace(mut re, mut im, size)
-        for k in 0..=size / 2 { loud[k] = (re[k] * re[k] + im[k] * im[k]) }
+        // One transform does both channels: with left as real and right as imaginary part, bins k and -k together hold twice the power of the two.
+        for k in 0..=size / 2 { let m = (size - k) % size; loud[k] = (re[k] * re[k] + im[k] * im[k] + re[m] * re[m] + im[m] * im[m]) * 0.25 }
         for y in 0..b.h {
             let (hi, lo) = (bins[y.to_u64()], bins[y.to_u64() + 1])
             let power = 0.0f32
@@ -193,8 +195,8 @@ priv fn cell(mut c: Canvas, clip: Clip, r: Report, b: Box, zoom: u64, full: bool
     let waves = Box { h: tall * 2 / 5, ..area }
     let heatmap = Box { y: top + waves.h + 12, h: tall - waves.h - 12, ..area }
     if n == 0 { return }
-    wave(mut c, clip, waves, 0, n, zoom)
-    let lanes: i64 = if r.qa.stereo_correlation >= 0.99999 || clip.mono { 1 } else { 2 }
+    let lanes = lanes_of(clip)
+    wave(mut c, clip, waves, 0, n, zoom, lanes)
     let lane_h = waves.h / lanes
     for lane in 0..lanes {
         let y = top + lane_h * lane
@@ -209,7 +211,7 @@ priv fn cell(mut c: Canvas, clip: Clip, r: Report, b: Box, zoom: u64, full: bool
         let s = Box { x: b.x + b.w - seam, y: top + 24, w: seam, h: waves.h - 48 }
         let half = std.num.min((clip.buf.sample_rate / 200).to_u64(), n / 2)
         let torn = [f.code.clone() for f in r.findings].contains("seam")
-        wave(mut c, clip, s, n - half, n + half, zoom)
+        wave(mut c, clip, s, n - half, n + half, zoom, lanes)
         let mid = s.x + s.w / 2
         for y in 0..s.h { if y % 6 < 3 { c.dot(mid, s.y + y, DIM) } }
         if torn {

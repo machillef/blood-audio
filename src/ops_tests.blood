@@ -52,6 +52,11 @@ test "wrong input is refused with words that help" {
             ("{\"do\":\"layer\",\"of\":\"tune\",\"voice\":\"tap\"}", "no_id: there is no sound \"tune\" to put a layer in"), ("{\"do\":\"track\",\"of\":\"tune\",\"id\":\"lead\",\"steps\":\"1.3\"}", "bad_value: tune/lead: \"steps\" has 3 steps")
             ("{\"do\":\"track\",\"of\":\"tune\",\"id\":\"lead\",\"steps\":\"1.x.\"}", "bad_value: tune/lead: step 3 is \"x\""), ("{\"do\":\"track\",\"of\":\"tune\",\"id\":\"lead\",\"steps\":\"1é.\"}", "bad_value: tune/lead: step 2 is \"é\""), ("{\"do\":\"track\",\"of\":\"tune\",\"id\":\"lead\",\"hz\":440}", "bad_value: tune/lead: there is no field \"hz\"")
             ("{\"do\":\"track\",\"of\":\"tune\",\"id\":\"lead\",\"arp\":[1,2,3]}", "bad_value: tune/lead: \"arp\" must be one or two numbers"), ("{\"do\":\"remove\",\"id\":\"nope\"}", "no_id: there is no sound or music \"nope\"")
+            ("{\"do\":\"layer\",\"of\":\"hit\",\"id\":\"x/../../victim\",\"voice\":\"tap\"}", "bad_value: hit/x/../../victim: layer id \"x/../../victim\" cannot be a file name"), ("{\"do\":\"track\",\"of\":\"tune\",\"id\":\"../t\",\"voice\":\"chip\",\"steps\":\"1...\"}", "bad_value: tune/../t: track id \"../t\" cannot be a file name")
+            ("{\"do\":\"remove\",\"id\":\"hit\",\"of\":42}", "bad_argument: remove: \"of\" must name a sound or piece, not 42"), ("{\"do\":\"remove\",\"id\":\"hit\",\"of\":\"\"}", "bad_argument: remove: \"of\" must name"), ("{\"do\":\"remove\",\"id\":\"hit\",\"of\":null}", "bad_argument: remove: \"of\" must name")
+            ("{\"do\":\"remove\",\"of\":\"hit\"}", "bad_argument: remove: \"id\" must name"), ("{\"do\":\"remove\",\"of\":\"hit\",\"id\":7}", "bad_argument: remove: \"id\" must name")
+            ("{\"do\":\"project\"}", "bad_argument: project: \"name\" must be text"), ("{\"do\":\"project\",\"name\":5}", "bad_argument: project: \"name\" must be text, not 5")
+            ("{\"do\":\"track\",\"of\":\"tune\",\"id\":\"lead\",\"duty\":\"50\"}", "bad_value: tune/lead: \"duty\" must be the number 12|25|50|75, not \"50\""), ("{\"do\":\"track\",\"of\":\"tune\",\"voice\":\"bass\",\"steps\":\"1...\",\"pan\":0.5}", "bad_value: tune/bass: there is no field \"pan\"")
             ("{\"do\":\"copy\",\"id\":\"hit\",\"to\":\"tune\"}", "id_taken: there already is a \"tune\""), ("{\"do\":\"remove\",\"id\":\"hit\",\"why\":1}", "bad_argument: remove takes no \"why\"")
         ] {
             let got = says(send(log, "edit", "{\"file\":\"/p.json\",\"changes\":[$change]}"))
@@ -63,7 +68,7 @@ test "wrong input is refused with words that help" {
             ("render", "{\"file\":\"/p.json\",\"id\":\"hit\",\"variation\":2}", "bad_argument"), ("render", "{\"file\":\"/p.json\",\"out\":\"/x.wav\"}", "bad_argument"), ("visualize", "{\"file\":\"/p.json\",\"width\":5}", "bad_argument")
             ("qa", "{\"file\":\"/none.wav\"}", "no_file"), ("validate", "{\"file\":\"/p.json\",\"loop\":true}", "bad_argument"), ("play", "{\"file\":\"/p.json\"}", "bad_argument"), ("qa", "{\"file\":\"/p.json\",\"id\":7}", "bad_argument")
         ] { let got = says(send(log, name, args)); if !got.starts_with("$want: ") { std.test.fail_msg("$name $args: $got") } }
-        for (body, want) in [("[", "bad_project"), ("[]", "bad_project"), ("{\"songs\":[]}", "bad_project"), ("{\"sounds\":{}}", "bad_project"), ("{\"sounds\":[7]}", "bad_value"), ("{\"sounds\":[{\"id\":\"a\",\"layers\":[3]}]}", "bad_value"), ("{\"sounds\":[{\"id\":\"a\",\"layers\":[]},{\"id\":\"a\",\"layers\":[]}]}", "bad_value"), ("{}", "empty")] {
+        for (body, want) in [("{\"name\":5}", "bad_project"), ("{\"sounds\":[{\"id\":\"a\",\"layers\":[{\"id\":\"../b\",\"voice\":\"tap\"}]}]}", "bad_value"), ("[", "bad_project"), ("[]", "bad_project"), ("{\"songs\":[]}", "bad_project"), ("{\"sounds\":{}}", "bad_project"), ("{\"sounds\":[7]}", "bad_value"), ("{\"sounds\":[{\"id\":\"a\",\"layers\":[3]}]}", "bad_value"), ("{\"sounds\":[{\"id\":\"a\",\"layers\":[]},{\"id\":\"a\",\"layers\":[]}]}", "bad_value"), ("{}", "empty")] {
             std.sys.Fs.write_atomic("/b.json", body)?
             let got = says(send(log, "validate", "{\"file\":\"/b.json\"}"))
             if !got.starts_with("$want: ") { std.test.fail_msg("$body: $got") }
@@ -71,6 +76,29 @@ test "wrong input is refused with words that help" {
         for body in ["", "RIFF", "RIFF\u{4}   WAVEfmt nothing here that a decoder could use at all"] {
             std.sys.Fs.write_atomic("/b.wav", body)?
             assert says(send(log, "inspect", "{\"file\":\"/b.wav\"}")).starts_with("bad_wav: ")
+        }
+    }
+}
+
+test "parts without a name get one when a file is read" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Empty, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.sys.Fs.write_atomic("/p.json", "{\"sounds\":[{\"id\":\"a\",\"layers\":[{\"voice\":\"tap\"},{\"id\":\"\",\"voice\":\"tap\",\"hz\":400},{\"id\":null,\"voice\":\"tap\",\"hz\":500},{\"id\":\"tap-2\",\"voice\":\"brush\"}]}]}")?
+        let log = Log {}
+        let made = send(log, "render", "{\"file\":\"/p.json\",\"out\":\"/w\",\"stems\":true}")
+        assert std.text.join([word(s, "file") for s in items(at(made, "stems"))], " ") == "/w/a.stem-tap.wav /w/a.stem-tap-3.wav /w/a.stem-tap-4.wav /w/a.stem-tap-2.wav"
+        // Only the one that is named goes.
+        assert word(send(log, "edit", "{\"file\":\"/p.json\",\"changes\":[{\"do\":\"remove\",\"of\":\"a\",\"id\":\"tap\"}]}"), "file") == "/p.json"
+        assert std.text.join([word(l, "id") for l in items(at(items(at(js(std.sys.Fs.read_text("/p.json")?), "sounds"))[0], "layers"))], " ") == "tap-3 tap-4 tap-2"
+        // A voice without pan does not inherit one.
+        assert says(send(log, "edit", "{\"file\":\"/p.json\",\"changes\":[{\"do\":\"layer\",\"of\":\"a\",\"id\":\"tap-3\",\"pan\":0.5},{\"do\":\"layer\",\"of\":\"a\",\"id\":\"tap-3\",\"voice\":\"sub\"}]}")) == ": "
+    }
+}
+
+test "the server only agrees to versions of MCP that it speaks" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Empty, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        for (asked, want) in [("\"2024-11-05\"", "2024-11-05"), ("\"2025-03-26\"", "2025-03-26"), ("\"2025-06-18\"", "2025-06-18"), ("\"1999-01-01\"", "2025-06-18"), ("\"\"", "2025-06-18"), ("7", "2025-06-18")] {
+            let a = respond(Log {}, js("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":$asked}}")) ?? .Null
+            assert word(at(a, "result"), "protocolVersion") == want
         }
     }
 }

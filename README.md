@@ -123,6 +123,7 @@ Clips are rendered on all cores, one clip on one core, so the theme takes most o
 - Checks measure, they do not listen. A file that passes is technically clean, and may still sound dull or wrong.
 - A 48 kHz sample rate, 16 or 24 bits, `.wav` only. No recorded samples, no other formats.
 - Music has 16th-note steps, one tempo and one scale for each piece. The kits and voices are those of Blood's `audio` package.
+- A mono file counts as heard from two speakers, so it is as loud as the same sound in stereo. Meters that count one channel, such as `ffmpeg -af ebur128` without `dualmono=true`, read 3 LU less.
 - Loudness is defined over 400 ms. A shorter sound is measured as if silence followed it.
 - Hashes hold for one version of the program and of Blood's `audio` package. A newer one may sound slightly different.
 

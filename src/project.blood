@@ -23,7 +23,8 @@ pub fn load(path: str, book: Book) -> Project needs { std.sys.Fs } fails { Fault
         if keys.get(i) != "name" && keys.get(i) != "sounds" && keys.get(i) != "music" { fail Fault { code: "bad_project", says: "$path: a project has no \"${keys.get(i)}\"", hint: "It has name, sounds and music." } }
     }
     for k in ["sounds", "music"] { if !at(v, k).is_null() && !at(v, k).is_array() { fail Fault { code: "bad_project", says: "$path: \"$k\" must be a list" } } }
-    let p = Project { name: word(v, "name"), sounds: items(at(v, "sounds")), music: items(at(v, "music")) }
+    if !at(v, "name").is_null() && !at(v, "name").is_str() { fail Fault { code: "bad_project", says: "$path: \"name\" must be text, not ${at(v, "name").encode()}" } }
+    let p = Project { name: word(v, "name"), sounds: [named(s, "layers") for s in items(at(v, "sounds"))], music: [named(m, "tracks") for m in items(at(v, "music"))] }
     p.sound(book)?
     p
 }
@@ -77,10 +78,12 @@ priv fn sound_item(v: std.json.Value, music: bool, book: Book) fails { Fault } {
         let name = word(one, "id")
         let place = "$id/${if name == "" { "$inner ${i + 1}" } else { name }}"
         let voice = word(one, "voice")
-        if name != "" { if names.contains(name) { fail bad_value("$id has two ${inner}s called \"$name\"", "") }; names.push(name) }
+        if name != "" { if names.contains(name) { fail bad_value("$id has two ${inner}s called \"$name\"", "") }; names.push(name.clone()) }
         let voices = [p.name.clone() for p in book.parts if p.place == "both" || p.place == kind]
         if !voices.contains(voice) { fail bad_value("$place: ${if voice == "" { "\"voice\" is missing" } else { "there is no voice \"$voice\" for $kind" }}", "Voices: ${std.text.join(voices, ", ")}") }
         sound_fields(one, book.fields(inner, voice), place)?
+        // Stems are files with this name.
+        if !good_id(name) { fail bad_value("$place: $inner id ${at(one, "id").encode()} cannot be a file name", "Use up to 64 letters, digits, - and _.") }
         if voice == "chip" && !at(one, "arp").is_null() {
             let arp = items(at(one, "arp"))
             if arp.len() < 1 || arp.len() > 2 || (for a in arp { if !((a.as_f64() ?? 99.0).abs() <= 48.0) { break true } } else { false }) { fail bad_value("$place: \"arp\" must be one or two numbers from -48 to 48, not ${at(one, "arp").encode()}", "[4, 7] is a major chord.") }
@@ -131,7 +134,16 @@ pub fn Project.change(mut p: Project, c: std.json.Value, book: Book) -> str fail
     }
     let .Object { keys, .. } = c else { fail bad("a change must be an object") }
     for i in 0..keys.len() { if !takes.contains(keys.get(i)) { fail Fault { code: "bad_argument", says: "$does takes no \"${keys.get(i)}\"", hint: "It takes: ${std.text.join(takes, ", ")}" } } }
-    if does == "project" { p.name = word(c, "name"); return "" }
+    if does == "project" {
+        if !at(c, "name").is_str() { fail bad("project: \"name\" must be text, not ${at(c, "name").encode()}") }
+        p.name = word(c, "name")
+        return ""
+    }
+    // Taking the wrong thing away is worse than refusing, so nothing here is guessed.
+    if does == "remove" {
+        if id == "" { fail bad("remove: \"id\" must name what to remove, not ${at(c, "id").encode()}") }
+        if (try c.get("of")).ok().is_some() && of == "" { fail bad("remove: \"of\" must name a sound or piece, not ${at(c, "of").encode()}. Leave it out to remove a whole one") }
+    }
     if does == "copy" {
         let (whole, music) = p.item(id)?
         let to = word(c, "to")
@@ -152,6 +164,22 @@ pub fn Project.change(mut p: Project, c: std.json.Value, book: Book) -> str fail
     if left.len() == all.len() { fail Fault { code: "no_id", says: "there is no \"$id\" in \"$of\"", hint: "There is: ${std.text.join([word(x, "id") for x in all], ", ")}" } }
     p.put(if music { "music" } else { "sound" }, of, obj().put("id", text(of)).put(key, list(move left)).done(), book)?
 }
+/// Every layer or track without an id gets the name of its voice, so that a change can point at it and its stem has a file of its own.
+priv fn named(v: std.json.Value, key: str) -> std.json.Value {
+    if !at(v, key).is_array() || at(v, key).len() == 0 { return v.clone() }
+    let all = items(at(v, key))
+    let names = [word(x, "id") for x in all]
+    for i in 0..all.len() {
+        let (id, voice) = (at(all[i], "id"), word(all[i], "voice"))
+        if voice == "" || !(id.is_null() || id.as_str() == .Some("")) { continue }
+        let name = voice.clone()
+        let n: u64 = 2
+        while names.contains(name) { name = "$voice-$n"; n += 1 }
+        names[i] = name.clone()
+        all[i] = merged(obj().put("id", text(name)).done(), merged(all[i], obj().put("id", .Null).done()))
+    }
+    merged(v, obj().put(key, list(move all)).done())
+}
 /// Adds a sound or piece, or changes the one that has the id.
 priv fn Project.put(mut p: Project, kind: str, id: str, v: std.json.Value, book: Book) -> str fails { Fault } {
     let music = kind == "music"
@@ -160,19 +188,7 @@ priv fn Project.put(mut p: Project, kind: str, id: str, v: std.json.Value, book:
     let old = if found is .Some(f) { if music { p.music[f.0].clone() } else { p.sounds[f.0].clone() } } else { obj().done() }
     let next = merged(old, v)
     let key = if music { "tracks" } else { "layers" }
-    // Every layer gets a name, so that the next change can point at it.
-    let all = items(at(next, key))
-    let names = [word(x, "id") for x in all]
-    for i in 0..all.len() {
-        if names[i] != "" || word(all[i], "voice") == "" { continue }
-        let voice = word(all[i], "voice")
-        let name = voice.clone()
-        let n: u64 = 2
-        while names.contains(name) { name = "$voice-$n"; n += 1 }
-        names[i] = name.clone()
-        all[i] = merged(obj().put("id", text(name)).done(), all[i])
-    }
-    if all.len() > 0 { next = merged(next, obj().put(key, list(move all)).done()) }
+    next = named(next, key)
     if found is .Some(f) { if music { p.music[f.0] = next } else { p.sounds[f.0] = next } } else if music { p.music.push(next) } else { p.sounds.push(next) }
     id.clone()
 }
@@ -181,6 +197,6 @@ priv fn inner(old: std.json.Value, v: std.json.Value, part: str, book: Book) -> 
     let voice = word(v, "voice")
     if voice == "" || voice == word(old, "voice") { return merged(old, v) }
     let kept = obj()
-    for f in book.fields(part, "") { if !at(old, f.name).is_null() { kept = (move kept).put(f.name, at(old, f.name)) } }
+    for f in book.shared(part, voice) { if !at(old, f.name).is_null() { kept = (move kept).put(f.name, at(old, f.name)) } }
     merged((move kept).done(), v)
 }

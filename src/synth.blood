@@ -229,11 +229,18 @@ pub fn stems(v: std.json.Value, take: u64, music: bool, book: Book) -> Vec<Stem>
     let sc = arrange(m, book)
     let looped = at(m, "loop").as_bool() ?? true
     let body = audio.ns_to_frame(sc.dur_ns - ms(num(m, "tail") * 1000.0), audio.SR)
+    // The end of the ring-out fades as in bounce_loop, or the stems would not add up to the mix.
+    let fade = audio.ns_to_frame(audio.LoopSpec {}.tail_fade_ns, audio.SR)
     let out: Vec<Stem> = []
     for s in move sc.bounce_stems(audio.KitBank.empty()) {
         let buf = move s.audio
         if looped {
-            for i in body * 2..buf.samples.len() { buf.samples[i % (body * 2)] += buf.samples[i] }
+            let end = buf.frames()
+            let soft = std.num.min(fade, end - body)
+            for i in body..end {
+                let u = if end - i <= soft { (end - i - 1).to_f32() / soft.to_f32() } else { 1.0 }
+                for c in 0u64..2 { buf.samples[i % body * 2 + c] += buf.samples[i * 2 + c] * u * u * (3.0 - 2.0 * u) }
+            }
             buf.samples.truncate(body * 2)
         }
         out.push(Stem { name: s.name.clone(), buf })

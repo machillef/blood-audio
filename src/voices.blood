@@ -3,8 +3,8 @@ namespace blood_audio
 
 pub enum Kind { Text, Flag, Object, List, Pitch, Choice { all: Vec<str> }, Number { lo: f64, hi: f64, whole: bool } }
 pub struct Field { pub name: str, pub kind: Kind, pub or: str, pub says: str }
-/// `place` is sound, music or both for a voice, and empty for the other parts of a project.
-pub struct Part { pub name: str, pub place: str, pub says: str, pub fields: Vec<Field> }
+/// `place` is sound, music or both for a voice, and empty for the other parts of a project. A voice in the `centre` takes no pan.
+pub struct Part { pub name: str, pub place: str, pub centre: bool, pub says: str, pub fields: Vec<Field> }
 
 /// A part starts at the margin. Its fields follow: name, kind, default, text. The kind is a range (# marks whole numbers), a choice or a type.
 /// "!" as a default marks a required field, "-" one without a default.
@@ -17,7 +17,7 @@ sound: A sound effect: layers that are mixed, brought to one loudness and kept b
   variations #1..32 1 How many takes of it to render. The first is as written.
   vary object - {'pitch': semitones, 'gain': dB, 'time': ms, 'bright': 0..1}, how far the other takes may stray.
   room 0..1 0 Early reflections of a small room.
-  channels #1..2 2 1 for a sound that the game places in space.
+  channels #1..2 2 1 for a sound that the game places in space. Its loudness counts as heard from two speakers.
   lufs -60..-6 -18 Loudness to reach.
   peak -20..-1 -1.5 Highest true peak in dBTP.
   allow list - Codes of findings to accept for it.
@@ -72,7 +72,7 @@ tap sound: A soft body hit whose pitch falls from hz to to.
   to pitch 80 Where the pitch falls to.
   ms 5..5000 90 Length.
   click 0..1 0.3 Noise at the very start.
-sub sound: A clean low thump from hz down to to.
+sub sound centre: A clean low thump from hz down to to.
   hz pitch 110 Pitch.
   to pitch 45 Where the pitch falls to.
   ms 20..5000 220 Length.
@@ -148,27 +148,27 @@ choir both: A sung vowel.
   bright 0..1 0.55 Open or dark.
   vibrato 0..60 12 Cents.
   room 0..1 0.4 Send to the reverb.
-bass both: A warm mono sub bass with some drive.
+bass both centre: A warm mono sub bass with some drive.
   hz pitch A1 Pitch.
   ms 30..10000 300 Length.
   glide 0..2000 0 Milliseconds to slide from the last note.
   warm 0..1 0.7 Fuller.
   grit 0..1 0.24 Drive.
   bright 0..1 0.48 More overtones.
-reese both: Two detuned saws that growl.
+reese both centre: Two detuned saws that growl.
   hz pitch A1 Pitch.
   ms 30..10000 500 Length.
   glide 0..2000 0 Milliseconds to slide from the last note.
   dive 0..4 0 Octaves that it falls onto the note.
   room 0..1 0 Send to the reverb.
-horn both: A huge low brass swell.
+horn both centre: A huge low brass swell.
   hz pitch G1 Pitch.
   ms 100..20000 1200 Length.
   swell 25..4000 400 Milliseconds to open up.
   grit 0..1 0.6 Snarl.
   rub 0..12 0 Semitones to a second note above. 1 is sinister.
   room 0..1 0.5 Send to the reverb.
-boom both: A cinema drum with a long low tail.
+boom both centre: A cinema drum with a long low tail.
   hz pitch G1 Pitch.
   ms 120..2600 700 How long the low end rings.
   punch 0..1 0.8 Crack at the start.
@@ -203,7 +203,7 @@ pub fn parts() -> Vec<Part> {
         if !line.starts_with("  ") {
             let cut = line.find(":") ?? 0
             let head = line[0..cut].clone().split(" ")
-            out.push(Part { name: head[0].clone(), place: if head.len() > 1 { head[1].clone() } else { "" }, says: plain(line[cut + 2..]), fields: [] })
+            out.push(Part { name: head[0].clone(), place: if head.len() > 1 { head[1].clone() } else { "" }, centre: head.len() > 2, says: plain(line[cut + 2..]), fields: [] })
             continue
         }
         let w = line[2..].clone().split(" ")
@@ -218,17 +218,22 @@ pub fn parts() -> Vec<Part> {
 pub struct Book { pub parts: Vec<Part> }
 pub fn Book.new() -> Book { Book { parts: parts() } }
 fn Book.find(b: Book, name: str) -> Option<u64> { for i in 0..b.parts.len() { if b.parts[i].name == name { break .Some(i) } } else { .None } }
+/// The fields that a layer or track with this voice shares with the others.
+pub fn Book.shared(b: Book, part: str, voice: str) -> Vec<Field> {
+    let centre = if voice != "" && b.find(voice) is .Some(i) { b.parts[i].centre } else { false }
+    [f.clone() for f in b.parts[b.find(part) ?? 0].fields if !(centre && f.name == "pan")]
+}
 /// The fields that a layer or track with this voice can have. Tracks take pitch and length from their steps.
 pub fn Book.fields(b: Book, part: str, voice: str) -> Vec<Field> {
-    let own = b.parts[b.find(part) ?? 0].fields
-    let out = [f.clone() for f in own]
+    let out = b.shared(part, voice)
     if voice != "" && b.find(voice) is .Some(i) { for f in b.parts[i].fields { if part != "track" || (f.name != "hz" && f.name != "ms") { out.push(f.clone()) } } }
     out
 }
+fn numeric(s: str) -> bool { (try std.num.parse_f64(s)).ok().is_some() }
 fn Kind.words(k: Kind) -> str {
     match k {
         .Text => "text", .Flag => "true or false", .Object => "an object", .List => "a list", .Pitch => "20 to 20000 Hz or a note such as \"C5\""
-        .Choice { all } => std.text.join(all, "|"), .Number { lo, hi, whole } => "${if whole { "a whole number " } else { "" }}${exact(lo.to_f32()).encode()} to ${exact(hi.to_f32()).encode()}"
+        .Choice { all } => "${if numeric(all[0]) { "the number " } else { "" }}${std.text.join(all, "|")}", .Number { lo, hi, whole } => "${if whole { "a whole number " } else { "" }}${exact(lo.to_f32()).encode()} to ${exact(hi.to_f32()).encode()}"
     }
 }
 
@@ -263,7 +268,8 @@ pub fn sound_fields(v: std.json.Value, fields: [Field], at_place: str) fails { F
         }
         let good = match f.kind {
             .Text => x.is_str(), .Flag => x.is_bool(), .Object => x.is_object(), .List => x.is_array(), .Pitch => midi_of(x).is_some()
-            .Choice { all } => all.contains(if x.as_u64() is .Some(n) { "$n" } else { x.as_str() ?? "" })
+            // A number among the choices must be written as one: 50, not "50".
+            .Choice { all } => if x.as_u64() is .Some(n) { all.contains("$n") } else { let s = x.as_str() ?? ""; all.contains(s) && !numeric(s) }
             .Number { lo, hi, whole } => if x.as_f64() is .Some(n) { n >= lo && n <= hi && (!whole || x.as_u64().is_some()) } else { false }
         }
         if !good { fail bad_value("$at_place: \"${f.name}\" must be ${f.kind.words()}, not ${x.encode()}", f.says) }
@@ -289,7 +295,7 @@ pub fn Book.print(b: Book, from: str, voices: bool) -> str {
     let out = ""
     for p in b.parts {
         if voices != (p.place != "") || (!voices && p.name != from) { continue }
-        out.push("${p.name}${if p.place == "sound" { " (sounds only)" } else { "" }}: ${p.says}\n")
+        out.push("${p.name}${if p.place == "sound" { " (sounds only)" } else { "" }}: ${p.says}${if p.centre { " Always in the middle, so it takes no pan." } else { "" }}\n")
         for f in p.fields {
             let or = if f.or == "!" { ", required" } else if f.or == "-" { "" } else { ", default ${f.or}" }
             out.push("  ${f.name} (${if f.kind is .Pitch { "pitch" } else { f.kind.words() }}$or): ${f.says}\n")

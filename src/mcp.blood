@@ -2,6 +2,8 @@
 namespace blood_audio
 
 const WELCOME: str = "blood-audio makes sound effects and music from JSON files, checks them and draws them. Call guide once before your first sound. Then open, edit in batches, look with visualize, validate, and render or export."
+/// Versions of MCP that this server speaks. A client that asks for another is offered the newest.
+const VERSIONS: str = "2025-06-18 2025-03-26 2024-11-05"
 pub fn serve() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     let log = Log.here()
     let lines = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 33554432 })
@@ -28,7 +30,7 @@ pub fn respond(log: Log, v: std.json.Value) -> Option<std.json.Value> needs { st
     let result = match word(v, "method") {
         m if m == "initialize" => {
             let asked = word(params, "protocolVersion")
-            obj().put("protocolVersion", text(if asked == "" { "2025-06-18" } else { asked })).put("capabilities", obj().put("tools", obj().done()).done())
+            obj().put("protocolVersion", text(if VERSIONS.split(" ").contains(asked) { asked } else { "2025-06-18" })).put("capabilities", obj().put("tools", obj().done()).done())
                 .put("serverInfo", obj().put("name", text("blood-audio")).put("version", text(VERSION)).done()).put("instructions", text(WELCOME)).done()
         }
         m if m == "ping" => obj().done()

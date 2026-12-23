@@ -35,7 +35,8 @@ pub fn command(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs
     let began = std.sys.Clock.now()
     let log = Log.here()
     try {
-        let out = if args[0] == "guide" { guide() } else { pretty(run(log, args[0], with_picture(args[0], read_args(tool(args[0])?, args)?))?.data) }
+        let data = run(log, args[0], with_picture(args[0], read_args(tool(args[0])?, args)?))?.data
+        let out = if args[0] == "guide" { word(data, "guide") } else { pretty(data) }
         log.note("cli", args[0], began, "")
         say(out, 0)
     } catch { Fault { code, says, hint } => { log.note("cli", args[0], began, code); sorry(code, says, hint) } }

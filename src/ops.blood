@@ -289,10 +289,10 @@ priv fn play(args: std.json.Value, book: Book) -> Reply needs { std.sys.Fs, std.
         if at(args, "variation").is_null() { one = merged(one, obj().put("variation", count(1)).done()) }
     }
     let c = hear(merged(one, obj().put("times", .Null).done()), book)?.clips[0]
+    let seconds = c.buf.frames().to_f64() * times.to_f64() / c.buf.sample_rate.to_f64()
+    if seconds > 600.0 { fail bad("play: ${fixed(seconds.to_f32(), 0)} seconds are too long. 600 is the most") }
     let samples: Vec<f32> = []
     for _ in 0..times { for x in c.buf.samples { samples.push(x) } }
-    let seconds = (samples.len() / 2).to_f64() / c.buf.sample_rate.to_f64()
-    if seconds > 600.0 { fail bad("play: ${fixed(seconds.to_f32(), 0)} seconds are too long. 600 is the most") }
     let found = for (name, extra) in [("pw-play", ""), ("paplay", ""), ("aplay", "-q")] { if std.sys.which(name, .BinaryOnly) is .Some(p) { break Option.Some((p, name.clone(), extra.clone())) } } else { .None }
     let .Some(player) = found else { fail Fault { code: "no_player", says: "there is no pw-play, paplay or aplay on this machine", hint: "render, visualize and qa work without one." } }
     let (program, name, extra) = player
