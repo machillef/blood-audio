@@ -157,14 +157,15 @@ class Program(unittest.TestCase):
     def test_play_refuses_long_sounds_before_it_copies_them(self):
         long = self.dir / "long.wav"
         with wave.open(str(long), "wb") as w:
-            w.setnchannels(1), w.setsampwidth(2), w.setframerate(48000), w.writeframes(bytes(2 * 48000 * 31))
+            w.setnchannels(1), w.setsampwidth(2), w.setframerate(48000), w.writeframes(bytes(2 * 48000 * 90))
         with subprocess.Popen([PROGRAM, "play", long, "--times", "20"], stdout=subprocess.PIPE, env={**os.environ, "PATH": ""}) as p:
             error = json.loads(p.stdout.read())["error"]
             _, status, use = os.wait4(p.pid, 0)
             p.returncode = os.waitstatus_to_exitcode(status)
         self.assertEqual((p.returncode, error["code"]), (1, "bad_argument"))
-        self.assertIn("620 seconds", error["says"])
-        self.assertLess(use.ru_maxrss, 150_000)  # 20 copies would be 240 MB on their own
+        self.assertIn("1800 seconds", error["says"])
+        # The number starts at what this Python holds, up to 200 MB. 20 copies would be 690 MB on their own.
+        self.assertLess(use.ru_maxrss, 400_000)
 
     def test_same_project_same_bytes_and_every_take_differs(self):
         self.start()
