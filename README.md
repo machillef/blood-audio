@@ -21,7 +21,7 @@ One recipe, five footsteps ([1](docs/renders/step.1.wav), [2](docs/renders/step.
 
 ## Build
 
-Linux, Blood 0.0.21 and clang.
+Linux, Blood 0.0.22 and clang.
 
 ```bash
 tools/build.sh          # build/blood-audio, one program without libraries of its own
