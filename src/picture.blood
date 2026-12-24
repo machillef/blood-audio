@@ -1,0 +1,275 @@
+/// Draws clips as a picture: wave, spectrogram, loudness, peak and the seam of a loop.
+namespace blood_audio
+
+/// Letters of 5 by 9 dots from space to ~, nine rows each. A digit of base 32 holds one row. The last two rows go below the line.
+const FONT: str = "000000000444440400aa0000000aavavaa004fke5u400pp248jj00cik8lid0044000000024888420084222480004lel4000044v44000000000448000v0000000000cc0011248gg00ehjlphe004c4444e00eh1248v00v2421he0026aiv2200vgu11he0068guhhe00v12488800ehhehhe00ehhf12c000cc00cc000cc00c480248g8420000v0v0000842124800eh1240400ehnlnge00ehhvhhh00uhhuhhu00ehggghe00sihhhis00vgguggv00vgguggg00ehgnhhf00hhhvhhh00e44444e0072222ic00hikokih00ggggggv00hrllhhh00hhpljhh00ehhhhhe00uhhuggg00ehhhlid00uhhukih00fgge11u00v44444400hhhhhhe00hhhhha400hhhllrh00hha4ahh00hha444400v1248gv00e88888e00gg8421100e22222e004ah000000000000v0084000000000e1fhf00gguhhhu0000fgggf0011fhhhf0000ehvge0068u88880000fhhhf1egguhhhh0040c44e0002062222icggikoki00c44444e0000qllll0000uhhhh0000ehhhe0000uhhhugg00fhhhf1100mpggg0000fge1u0088u88860000hhhhf0000hhha40000hhlla0000ha4ah0000hhhhf1e00v248v00244844200444444400844244800008l20000"
+
+const BACK: u32 = 0x0e1117
+const PANEL: u32 = 0x161b22
+const RULE: u32 = 0x2d333d
+const DIM: u32 = 0x9aa4b2
+const INK: u32 = 0xe6edf3
+const WAVE: u32 = 0x3d8bfd
+const BODY: u32 = 0x9ecbff
+const GOOD: u32 = 0x3fb950
+const WARN: u32 = 0xe3b341
+const BAD: u32 = 0xff6b61
+
+@derive(Copy) struct Box { x: i64, y: i64, w: i64, h: i64 }
+
+struct Canvas { w: i64, h: i64, px: Vec<u8> }
+fn Canvas.new(w: i64, h: i64) -> Canvas {
+    let c = Canvas { w, h, px: Vec.filled((w * h * 4).to_u64(), 255) }
+    c.fill(Box { x: 0, y: 0, w, h }, BACK)
+    c
+}
+fn Canvas.dot(mut c: Canvas, x: i64, y: i64, ink: u32) {
+    if x < 0 || y < 0 || x >= c.w || y >= c.h { return }
+    let k = ((y * c.w + x) * 4).to_u64()
+    c.px[k] = (ink >> 16 & 255).to_u8()
+    c.px[k + 1] = (ink >> 8 & 255).to_u8()
+    c.px[k + 2] = (ink & 255).to_u8()
+}
+fn Canvas.fill(mut c: Canvas, b: Box, ink: u32) { for y in b.y..b.y + b.h { for x in b.x..b.x + b.w { c.dot(x, y, ink) } } }
+/// Text with dots of 2 by 2 pixels. A letter is 12 wide and 18 tall. Returns where it ends.
+fn Canvas.say(mut c: Canvas, x: i64, y: i64, words: str, ink: u32) -> i64 {
+    let at_x = x
+    for i in 0..words.len() {
+        let code = words.byte(i)
+        if code < 32 || code > 126 { if code < 128 || code >= 192 { at_x += 12 }; continue }
+        for row in 0u64..9 {
+            let d = FONT.byte((code - 32).to_u64() * 9 + row)
+            let bits = (if d >= 'a' { d - 'a' + 10 } else { d - '0' }).to_u32()
+            for col in 0u32..5 { if bits >> (4 - col) & 1 == 1 { c.fill(Box { x: at_x + col.to_i64() * 2, y: y + row.to_i64() * 2, w: 2, h: 2 }, ink) } }
+        }
+        at_x += 12
+    }
+    at_x
+}
+fn wide(words: str) -> i64 { words.len().to_i64() * 12 - 2 }
+/// `words` cut to what fits into `room` pixels.
+fn cut(words: str, room: i64) -> str {
+    let n = std.num.max(room / 12, 0).to_u64()
+    if words.len() <= n { words.clone() } else if n < 3 { "" } else { "${words[0..words.floor_char_boundary(n - 2)]}.." }
+}
+
+/// Dark violet over red to pale yellow, for 0 to 1.
+fn heat(v: f32) -> u32 {
+    let stops: [[f32; 3]; 6] = [[14.0, 12.0, 28.0], [59.0, 22.0, 104.0], [140.0, 41.0, 120.0], [222.0, 73.0, 90.0], [252.0, 156.0, 92.0], [252.0, 246.0, 190.0]]
+    let at_stop = v.max(0.0).min(1.0) * 5.0
+    let i = std.num.min(at_stop.to_u64(), 4)
+    let t = at_stop - i.to_f32()
+    let out = 0u32
+    for c in 0u64..3 { out = out << 8 | (stops[i][c] + (stops[i + 1][c] - stops[i][c]) * t).to_u32() }
+    out
+}
+
+/// Steps for a time axis: 1, 2 or 5 times a power of ten, at most `most` of them.
+priv fn tick_of(seconds: f64, most: f64) -> f64 {
+    let step = 0.001
+    while true {
+        for m in [1.0f64, 2.0, 5.0] { if seconds / (step * m) <= most { return step * m } }
+        step *= 10.0
+    }
+    step
+}
+priv fn time_words(t: f64, step: f64) -> str { if step < 0.1 { "${fixed((t * 1000.0).to_f32(), 0)} ms" } else if step < 1.0 { "${fixed(t.to_f32(), 1)} s" } else { "${fixed(t.to_f32(), 0)} s" } }
+
+priv fn height(mid: i64, half: f32, v: f32) -> i64 { mid - (v.max(-1.0).min(1.0) * half).round().to_i64() }
+priv fn time_axis(mut c: Canvas, a: Box, seconds: f64) {
+    let step = tick_of(seconds, (a.w / 96).to_f64().max(1.0))
+    let t = 0.0
+    while t <= seconds * 1.0001 {
+        let x = a.x + (t / seconds * a.w.to_f64()).to_i64()
+        for y in 0i64..5 { c.dot(x, a.y + a.h + y, DIM) }
+        let w = time_words(t, step)
+        if x + wide(w) / 2 <= a.x + a.w + 20 { let _ = c.say(std.num.max(x - wide(w) / 2, a.x), a.y + a.h + 7, w, DIM) }
+        t += step
+    }
+}
+/// One lane if both channels are the same, else two.
+fn lanes_of(clip: Clip) -> i64 { if clip.mono || (for i in 0..clip.buf.frames() { if clip.buf.samples[i * 2] != clip.buf.samples[i * 2 + 1] { break false } } else { true }) { 1 } else { 2 } }
+/// Lowest and highest sample for each column of `b`, with the average level inside.
+/// The box is as high as `zoom` halvings of full scale.
+priv fn wave(mut c: Canvas, clip: Clip, b: Box, from: u64, to: u64, zoom: u64, lanes: i64) {
+    let grow = std.f64.pow(2.0, zoom.to_f64()).to_f32()
+    c.fill(b, PANEL)
+    let tall = b.h / lanes
+    let frames = to - from
+    for lane in 0..lanes {
+        let mid = b.y + tall * lane + tall / 2
+        let half = (tall / 2 - 3).to_f32()
+        for level in [1.0f32, 0.5] {
+            let d = (half * level).to_i64()
+            for x in 0..b.w { if level == 1.0 || x % 6 < 3 { c.dot(b.x + x, mid - d, RULE); c.dot(b.x + x, mid + d, RULE) } }
+        }
+        for x in 0..b.w { c.dot(b.x + x, mid, RULE) }
+        let n = clip.buf.frames()
+        let old = mid
+        for x in 0..b.w {
+            let i = from + frames * x.to_u64() / b.w.to_u64()
+            let j = std.num.max(from + frames * (x + 1).to_u64() / b.w.to_u64(), i + 1)
+            let (lo, hi, sum) = (2.0f32, -2.0f32, 0.0f32)
+            for k in i..j { let v = clip.buf.samples[(k % n) * 2 + lane.to_u64()]; lo = lo.min(v); hi = hi.max(v); sum += v * v }
+            let rms = (sum / (j - i).to_f32()).sqrt()
+            let (top, low) = (height(mid, half, hi * grow), height(mid, half, lo * grow))
+            // Few samples a pixel: join them to one line.
+            if frames < b.w.to_u64() * 2 { if x > 0 { top = std.num.min(top, old); low = std.num.max(low, old) }; old = height(mid, half, clip.buf.samples[(i % n) * 2 + lane.to_u64()] * grow) }
+            for q in top..=low { c.dot(b.x + x, q, WAVE) }
+            if frames >= b.w.to_u64() * 2 { for q in std.num.max(height(mid, half, rms * grow), top)..=std.num.min(height(mid, half, -rms * grow), low) { c.dot(b.x + x, q, BODY) } }
+            if hi >= 0.999 || lo <= -0.999 { c.fill(Box { x: b.x + x, y: mid - half.to_i64(), w: 1, h: 6 }, BAD); c.fill(Box { x: b.x + x, y: mid + half.to_i64() - 6, w: 1, h: 6 }, BAD) }
+        }
+    }
+}
+
+const LOW_HZ: f64 = 40.0
+const HIGH_HZ: f64 = 20000.0
+/// Levels from -80 to -10 dBFS over time, with pitch on a log scale. The channels add up as power, so opposite ones do not cancel.
+priv fn spectrogram(mut c: Canvas, clip: Clip, b: Box) {
+    let n = clip.buf.frames()
+    let rate = std.num.max(clip.buf.sample_rate, 1).to_f64()
+    let size: u64 = 4096
+    // A short window shows hits, a long one shows notes.
+    let span: u64 = if n < clip.buf.sample_rate.to_u64() * 2 { 1024 } else { 4096 }
+    let win = audio.hann_window(span)
+    let (re, im): (Vec<f32>, Vec<f32>) = (Vec.filled(size, 0.0), Vec.filled(size, 0.0))
+    let bins = [LOW_HZ * std.f64.pow(HIGH_HZ / LOW_HZ, 1.0 - y.to_f64() / b.h.to_f64()) / rate * size.to_f64() for y in 0..=b.h]
+    let loud: Vec<f32> = Vec.filled(size / 2 + 1, 0.0)
+    for x in 0..b.w {
+        let mid = (n * (x * 2 + 1).to_u64() / (b.w * 2).to_u64()).to_i64()
+        for i in 0..size {
+            let k = mid - (span / 2).to_i64() + i.to_i64()
+            let inside = i < span && (clip.looped || (k >= 0 && k < n.to_i64()))
+            let f = ((k + n.to_i64() * 8192) % n.to_i64()).to_u64()
+            re[i] = if inside { clip.buf.samples[f * 2] * win[i] } else { 0.0 }
+            im[i] = if inside { clip.buf.samples[f * 2 + 1] * win[i] } else { 0.0 }
+        }
+        audio.fft_radix2_inplace(mut re, mut im, size)
+        // One transform does both channels: with left as real and right as imaginary part, bins k and -k together hold twice the power of the two.
+        for k in 0..=size / 2 { let m = (size - k) % size; loud[k] = (re[k] * re[k] + im[k] * im[k] + re[m] * re[m] + im[m] * im[m]) * 0.25 }
+        for y in 0..b.h {
+            let (hi, lo) = (bins[y.to_u64()], bins[y.to_u64() + 1])
+            let power = 0.0f32
+            if hi - lo < 1.0 { let k = lo.to_u64(); let t = (lo - k.to_f64()).to_f32(); if k < size / 2 { power = loud[k] * (1.0 - t) + loud[k + 1] * t } }
+            else { for k in lo.to_u64()..=std.num.min(hi.to_u64(), size / 2) { power = power.max(loud[k]) } }
+            // A full-scale sine reads 0 dB.
+            let db = 10.0 * std.f64.log10(power.to_f64() * 16.0 / (span * span).to_f64() + 1.0e-13)
+            c.dot(b.x + x, b.y + y, heat(((db + 80.0) / 70.0).to_f32()))
+        }
+    }
+}
+
+const LEFT: i64 = 68
+/// How many halvings of full scale still hold every clip.
+priv fn zoom_for(clips: [Clip]) -> u64 {
+    let top: f32 = 0.0
+    for clip in clips { for x in clip.buf.samples { top = top.max(x.abs()) } }
+    let zoom: u64 = 0
+    while zoom < 8 && top * std.f64.pow(2.0, (zoom + 1).to_f64()).to_f32() < 0.95 { zoom += 1 }
+    zoom
+}
+/// Title, wave, spectrogram and axes of one clip. `full` adds the measurements below and the seam of a loop.
+priv fn cell(mut c: Canvas, clip: Clip, r: Report, b: Box, zoom: u64, full: bool) {
+    let n = clip.buf.frames()
+    let seconds = n.to_f64() / std.num.max(clip.buf.sample_rate, 1).to_f64()
+    let errors = [f.code.clone() for f in r.findings if f.level == "error"].len()
+    let (verdict, ink) = if errors > 0 { ("FAIL", BAD) } else if r.findings.len() > 0 { ("WARN", WARN) } else { ("PASS", GOOD) }
+    let right = b.x + b.w
+    let facts = "${fixed(r.qa.integrated_lufs, 1)} LUFS  ${fixed(r.qa.true_peak_dbtp, 1)} dBTP${if clip.looped && !full { "  seam ${fixed(r.jump, 3)}" } else { "" }}"
+    let edge = right - wide(verdict) - 16
+    c.fill(Box { x: edge, y: b.y, w: wide(verdict) + 16, h: 24 }, ink)
+    let _ = c.say(edge + 8, b.y + 5, verdict, BACK)
+    // A small one has the measurements on a line of their own.
+    let facts_at = if full { edge - 14 - wide(facts) } else { edge }
+    let _ = if full { c.say(facts_at, b.y + 5, facts, INK) } else { c.say(b.x, b.y + 31, facts, DIM) }
+    let length = if seconds < 1.0 { "${fixed((seconds * 1000.0).to_f32(), 0)} ms" } else { "${fixed(seconds.to_f32(), 2)} s" }
+    let kind = if full { "$length  ${if clip.mono { "mono" } else { "stereo" }}  ${clip.buf.sample_rate} Hz${if clip.looped { "  loop" } else { "" }}" } else { "$length${if clip.looped { "  loop" } else { "" }}" }
+    let name = cut(clip.label(), facts_at - 14 - b.x)
+    let after = c.say(b.x, b.y + 5, name, INK)
+    if facts_at - after > wide(kind) + 14 { let _ = c.say(after + 12, b.y + 5, kind, DIM) }
+    let top = b.y + (if full { 34 } else { 58 })
+    let foot = if full { 24 + 26 + 22 * std.num.min(r.findings.len(), 3).to_i64() + 4 } else { 24 }
+    let tall = b.y + b.h - foot - top
+    let seam = if full && clip.looped { 250 } else { 0 }
+    let area = Box { x: b.x + LEFT, y: top, w: b.w - LEFT - (if seam > 0 { seam + 14 } else if full { 74 } else { 0 }), h: tall }
+    let waves = Box { h: tall * 2 / 5, ..area }
+    let heatmap = Box { y: top + waves.h + 12, h: tall - waves.h - 12, ..area }
+    if n == 0 { return }
+    let lanes = lanes_of(clip)
+    wave(mut c, clip, waves, 0, n, zoom, lanes)
+    let lane_h = waves.h / lanes
+    for lane in 0..lanes {
+        let y = top + lane_h * lane
+        // The top line of a lane, and the dashed one 6 dB below it if there is room.
+        for (words, line) in [(if zoom == 0 { "0 dB" } else { "-${zoom * 6} dB" }, 3i64), ("-${zoom * 6 + 6} dB", lane_h / 4 + 1)] {
+            if line == 3 || lane_h >= 80 { let _ = c.say(b.x + LEFT - 6 - wide(words), y + line - 7, words, DIM) }
+        }
+        if lanes == 2 { let _ = c.say(b.x, y + lane_h / 2 - 7, if lane == 0 { "L" } else { "R" }, INK) }
+    }
+    if seam > 0 {
+        // The last 5 ms and then the first 5, with the words outside the plot.
+        let s = Box { x: b.x + b.w - seam, y: top + 24, w: seam, h: waves.h - 48 }
+        let half = std.num.min((clip.buf.sample_rate / 200).to_u64(), n / 2)
+        let torn = [f.code.clone() for f in r.findings].contains("seam")
+        wave(mut c, clip, s, n - half, n + half, zoom, lanes)
+        let mid = s.x + s.w / 2
+        for y in 0..s.h { if y % 6 < 3 { c.dot(mid, s.y + y, DIM) } }
+        if torn {
+            let grow = std.f64.pow(2.0, zoom.to_f64()).to_f32()
+            for lane in 0..lanes {
+                let (centre, room, k) = (s.y + s.h / lanes * lane + s.h / lanes / 2, (s.h / lanes / 2 - 3).to_f32(), lane.to_u64())
+                let (one, two) = (height(centre, room, clip.buf.samples[(n - 1) * 2 + k] * grow), height(centre, room, clip.buf.samples[k] * grow))
+                c.fill(Box { x: mid - 1, y: std.num.min(one, two), w: 4, h: (one - two).abs() + 1 }, BAD)
+                c.fill(Box { x: mid - 5, y: one - 3, w: 7, h: 7 }, BAD)
+                c.fill(Box { x: mid + 1, y: two - 3, w: 7, h: 7 }, BAD)
+            }
+        }
+        let _ = c.say(s.x, top, "loop seam", INK)
+        let jump = "jump ${fixed(r.jump, 3)}"
+        let _ = c.say(s.x + s.w - wide(jump), top, jump, if torn { BAD } else { GOOD })
+        let _ = c.say(s.x, s.y + s.h + 6, "last 5 ms", DIM)
+        let _ = c.say(s.x + s.w - wide("first 5 ms"), s.y + s.h + 6, "first 5 ms", DIM)
+    }
+    spectrogram(mut c, clip, heatmap)
+    for (hz, words) in [(100.0f64, "100"), (300.0, "300"), (1000.0, "1k"), (3000.0, "3k"), (10000.0, "10k")] {
+        let y = heatmap.y + ((1.0 - std.f64.log2(hz / LOW_HZ) / std.f64.log2(HIGH_HZ / LOW_HZ)) * heatmap.h.to_f64()).to_i64()
+        for x in 0i64..6 { c.dot(b.x + LEFT - 7 + x, y, DIM) }
+        let _ = c.say(b.x + LEFT - 10 - wide(words), y - 7, words, DIM)
+    }
+    let _ = c.say(b.x, heatmap.y + heatmap.h + 7, "Hz", DIM)
+    time_axis(mut c, heatmap, seconds)
+    if !full { return }
+    let bar = Box { x: area.x + area.w + 12, y: heatmap.y, w: 10, h: heatmap.h }
+    for y in 0..bar.h { c.fill(Box { y: bar.y + y, h: 1, ..bar }, heat(1.0 - y.to_f32() / bar.h.to_f32())) }
+    for (db, words) in [(-20i64, "-20 dB"), (-40, "-40"), (-60, "-60")] { let _ = c.say(bar.x + 14, bar.y + bar.h * (-10 - db) / 70 - 7, words, DIM) }
+    let y = heatmap.y + heatmap.h + 32
+    let q = r.qa
+    let words = "sub ${fixed(q.sub_db, 0)}  low ${fixed(q.low_db, 0)}  mid ${fixed(q.mid_db, 0)}  high ${fixed(q.high_db, 0)} dB   crest ${fixed(q.crest_factor_db, 0)} dB   clicks inside ${q.click_count}   starts at ${fixed(r.start_ms, 0)} ms"
+    let _ = c.say(b.x + LEFT, y, cut(words, b.w - LEFT), INK)
+    for i in 0..std.num.min(r.findings.len(), 3) { let f = r.findings[i]; let _ = c.say(b.x + LEFT, y + 22 * (i + 1).to_i64(), cut("${f.level}: ${f.says}", b.w - LEFT), if f.level == "error" { BAD } else { WARN }) }
+}
+
+/// One clip fills the picture. Several share it, three in a row.
+pub fn draw(title: str, clips: [Clip], reports: [Report], width: u64) -> image.Image {
+    let w = width.to_i64()
+    if clips.len() == 1 {
+        let c = Canvas.new(w, 640 + 22 * std.num.min(reports[0].findings.len(), 3).to_i64())
+        let area = Box { x: 18, y: 16, w: w - 36, h: c.h - 28 }
+        cell(mut c, clips[0], reports[0], area, zoom_for(clips), true)
+        return image.Image { w: c.w.to_u32(), h: c.h.to_u32(), pixels: move c.px }
+    }
+    let across = std.num.max(std.num.min(w / 420, clips.len().to_i64()), 1)
+    let rows = (clips.len().to_i64() + across - 1) / across
+    let (tall, gap) = (320i64, 26i64)
+    let c = Canvas.new(w, 56 + rows * (tall + gap))
+    let zoom = zoom_for(clips)
+    let scale = "same scales for all, colour -80 to -10 dB"
+    let _ = c.say(w - 18 - wide(scale), 18, scale, DIM)
+    let _ = c.say(18, 18, cut(title, w - 60 - wide(scale)), INK)
+    let one = (w - 36 - gap * (across - 1)) / across
+    for i in 0..clips.len() {
+        let k = i.to_i64()
+        cell(mut c, clips[i], reports[i], Box { x: 18 + k % across * (one + gap), y: 52 + k / across * (tall + gap), w: one, h: tall }, zoom, false)
+    }
+    image.Image { w: c.w.to_u32(), h: c.h.to_u32(), pixels: move c.px }
+}

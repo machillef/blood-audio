@@ -1,0 +1,305 @@
+/// The one description of everything a project file can hold. Checks, defaults and the guide all come from this table.
+namespace blood_audio
+
+pub enum Kind { Text, Flag, Object, List, Pitch, Choice { all: Vec<str> }, Number { lo: f64, hi: f64, whole: bool } }
+pub struct Field { pub name: str, pub kind: Kind, pub or: str, pub says: str }
+/// `place` is sound, music or both for a voice, and empty for the other parts of a project. A voice in the `centre` takes no pan.
+pub struct Part { pub name: str, pub place: str, pub centre: bool, pub says: str, pub fields: Vec<Field> }
+
+/// A part starts at the margin. Its fields follow: name, kind, default, text. The kind is a range (# marks whole numbers), a choice or a type.
+/// "!" as a default marks a required field, "-" one without a default.
+const PARTS: str = "
+sound: A sound effect: layers that are mixed, brought to one loudness and kept below a peak.
+  id text ! Its name in files and commands: letters, digits, - and _.
+  layers list ! What sounds, mixed together. See the voices.
+  seconds 0..60 0 Length. 0 lets it ring out and cuts the silence.
+  seed #0..999999 1 Another seed gives other noise and other variations.
+  variations #1..32 1 How many takes of it to render. The first is as written.
+  vary object - {'pitch': semitones, 'gain': dB, 'time': ms, 'bright': 0..1}, how far the other takes may stray.
+  room 0..1 0 Early reflections of a small room.
+  channels #1..2 2 1 for a sound that the game places in space. Its loudness counts as heard from two speakers.
+  lufs -60..-6 -18 Loudness to reach.
+  peak -20..-1 -1.5 Highest true peak in dBTP.
+  allow list - Codes of findings to accept for it.
+vary: How far takes 2 and up may stray from what is written, up or down.
+  pitch 0..12 0 Semitones. It moves all layers together, so chords stay in tune.
+  gain 0..12 0 dB, for each layer alone.
+  time 0..100 0 Milliseconds that a layer may come later.
+  bright 0..1 0 For voices with bright.
+music: A piece of music: tracks of steps over bars.
+  id text ! Its name in files and commands: letters, digits, - and _.
+  tracks list ! What plays. See the voices.
+  bpm 30..300 120 Beats per minute.
+  key C|C#|Db|D|D#|Eb|E|F|F#|Gb|G|G#|Ab|A|A#|Bb|B C The root of the scale.
+  scale major|minor|dorian|pentatonic|phrygian|locrian|harmonic_minor|diminished minor Steps count along it. pentatonic is the minor one.
+  bars #1..128 4 Length.
+  beats #2..7 4 Beats in a bar. A beat has 4 steps.
+  loop flag true Fold the ring-out into the start, so that it repeats without a seam.
+  tail 0..12 2 Seconds of ring-out after the last bar.
+  swing 50..75 50 Percent. 50 is straight, 67 is a shuffle.
+  humanize 0..8 0 Milliseconds that notes may stray.
+  seed #0..999999 1 For noise and humanize.
+  space 0..10 0 Seconds of reverb. 0 keeps the studio default.
+  pump -12..0 0 dB that a kick pushes the rest down.
+  lufs -60..-6 -16 Loudness to reach.
+  peak -20..-1 -1.5 Highest true peak in dBTP.
+  allow list - Codes of findings to accept for it.
+layer: One voice of a sound.
+  id text - Its name inside the sound. Defaults to the voice.
+  voice text ! One of the voices.
+  at 0..60000 0 Milliseconds after the start.
+  gain -60..12 0 dB in the mix.
+  pan -1..1 0 Left to right.
+track: One voice of a piece of music.
+  id text - Its name inside the piece. Defaults to the voice.
+  voice text ! One of the voices.
+  steps text ! 16ths, repeated to the end. Spaces and | are ignored. 1-9 and a-f are steps of the scale, ~ holds, . rests. For drum: x, X loud, o soft.
+  vels text - Loudness of each step, repeated: 1-9, X, x, o, or . for the default.
+  octave #0..8 4 Octave of step 1. 4 starts at middle C.
+  chord none|power|triad|open none Play a chord of the scale on each step.
+  length 0.05..1.5 0.9 Share of its steps that a note sounds.
+  from #1..128 1 First bar.
+  to #0..128 0 Last bar. 0 is the end.
+  gain -40..3 0 dB.
+  pan -1..1 0 Left to right.
+strike sound: A struck object with 8 ringing modes.
+  material wood|glass|metal|bell|felt wood What it is made of.
+  hz pitch 220 Pitch in Hz or as a note such as 'C5'.
+  ms 5..10000 180 How long it rings.
+  bright 0..1.5 0.5 Hardness of the hit.
+tap sound: A soft body hit whose pitch falls from hz to to.
+  hz pitch 180 Pitch.
+  to pitch 80 Where the pitch falls to.
+  ms 5..5000 90 Length.
+  click 0..1 0.3 Noise at the very start.
+sub sound centre: A clean low thump from hz down to to.
+  hz pitch 110 Pitch.
+  to pitch 45 Where the pitch falls to.
+  ms 20..5000 220 Length.
+chime sound: A pure bell tone.
+  hz pitch C6 Pitch.
+  ms 20..10000 500 Length.
+  shine 0..1 0.3 Strength of the octave above.
+tone sound: A smooth tone that swells, glides from hz to to, and fades.
+  hz pitch 440 Pitch.
+  to pitch 880 Where it glides to.
+  ms 10..20000 250 Length.
+air sound: Filtered air that swells and sweeps, for whooshes.
+  hz pitch 400 Where the filter starts.
+  to pitch 4000 Where it ends.
+  ms 10..20000 300 Length.
+  q 0.5..20 1.6 A high one whistles.
+  pan_to -1..1 - Where it moves to.
+scrape sound: Rough friction, for gravel, cloth and paper.
+  hz pitch 900 Where the filter starts.
+  to pitch 1600 Where it ends.
+  ms 10..20000 120 Length.
+brush sound: A short dry burst of noise around hz.
+  hz pitch 3000 Centre.
+  ms 5..5000 60 Length.
+clack sound: A run of wooden clacks that slows down.
+  count #1..32 6 How many.
+  ms 10..10000 300 How long they take.
+chip both: An 8-bit console voice.
+  wave pulse|triangle|noise|metallic pulse metallic is a short noise loop with a pitch.
+  duty 12|25|50|75 25 Width of the pulse. 12 is thin, 50 is hollow.
+  hz pitch A4 Pitch.
+  ms 10..20000 200 Length.
+  slide -72..72 0 Semitones that the pitch moves.
+  slide_ms 0..20000 0 How long that takes. 0 is the whole note.
+  arp list - One or two more notes in semitones, such as [4, 7], played in turn.
+  arp_hz 1..120 30 Notes a second for arp.
+  attack 1..4000 2 Milliseconds.
+  decay 0..10000 90 Milliseconds down to sustain.
+  sustain 0..1 0.7 Level while it is held.
+  release 1..8000 25 Milliseconds.
+  room 0..1 0.05 Send to the reverb.
+string both: A plucked string.
+  hz pitch A3 Pitch.
+  ms 50..10000 900 How long it may ring in a sound.
+  damping 0..1 0.28 A high one dies sooner.
+  bright 0..1 0.58 Hardness of the plectrum.
+  pick 0.05..0.5 0.26 Where it is plucked. Low is near the bridge.
+  room 0..1 0.2 Send to the reverb.
+glass both: A glassy FM bell or key.
+  hz pitch A4 Pitch.
+  ms 50..10000 900 How long it may ring in a sound.
+  attack 0..4000 0 Milliseconds.
+  decay 0.2..12 1 Times the usual ring.
+  detune 0..40 0 Cents between left and right.
+  warm 0..1 0.44 Fuller.
+  bright 0..1 0.56 More overtones.
+  room 0..1 0.3 Send to the reverb.
+mallet both: A 16-mode bar, bowl or drum skin.
+  material wood|glass|metal|membrane|bell wood What it is made of.
+  hz pitch A4 Pitch.
+  ms 50..10000 700 How long it may ring in a sound.
+  tight 0..1 0.7 Shorter.
+  bright 0..1 0.6 Hardness of the mallet.
+  room 0..1 0.2 Send to the reverb.
+choir both: A sung vowel.
+  vowel a|e|i|o|u a How it starts.
+  vowel_to a|e|i|o|u - How it ends.
+  hz pitch A3 Pitch.
+  ms 60..20000 900 Length.
+  attack 1..8000 60 Milliseconds.
+  release 5..8000 220 Milliseconds.
+  breath 0..1 0.14 Air.
+  bright 0..1 0.55 Open or dark.
+  vibrato 0..60 12 Cents.
+  room 0..1 0.4 Send to the reverb.
+bass both centre: A warm mono sub bass with some drive.
+  hz pitch A1 Pitch.
+  ms 30..10000 300 Length.
+  glide 0..2000 0 Milliseconds to slide from the last note.
+  warm 0..1 0.7 Fuller.
+  grit 0..1 0.24 Drive.
+  bright 0..1 0.48 More overtones.
+reese both centre: Two detuned saws that growl.
+  hz pitch A1 Pitch.
+  ms 30..10000 500 Length.
+  glide 0..2000 0 Milliseconds to slide from the last note.
+  dive 0..4 0 Octaves that it falls onto the note.
+  room 0..1 0 Send to the reverb.
+horn both centre: A huge low brass swell.
+  hz pitch G1 Pitch.
+  ms 100..20000 1200 Length.
+  swell 25..4000 400 Milliseconds to open up.
+  grit 0..1 0.6 Snarl.
+  rub 0..12 0 Semitones to a second note above. 1 is sinister.
+  room 0..1 0.5 Send to the reverb.
+boom both centre: A cinema drum with a long low tail.
+  hz pitch G1 Pitch.
+  ms 120..2600 700 How long the low end rings.
+  punch 0..1 0.8 Crack at the start.
+  grit 0..1 0.4 Drive.
+  room 0..1 0.4 Send to the reverb.
+drum both: A drum of an electronic kit.
+  role kick|hat|open_hat|rim|clap kick Which one.
+  tune -24..24 0 Semitones.
+  ms 30..5000 400 How long it may ring in a sound.
+  tight 0..1 0.75 Shorter.
+  warm 0..1 0.45 Fuller.
+  grit 0..1 0.15 Drive.
+  punch 0..1 0.7 Crack at the start.
+  bright 0..1 0.55 More treble.
+  room 0..1 0.12 Send to the reverb.
+"
+
+priv fn read_kind(spec: str) -> Kind {
+    if spec == "text" { return .Text }
+    if spec == "flag" { return .Flag }
+    if spec == "object" { return .Object }
+    if spec == "list" { return .List }
+    if spec == "pitch" { return .Pitch }
+    let whole = spec.starts_with("#")
+    let cut = spec.find("..") ?? return .Choice { all: spec.split("|") }
+    .Number { lo: std.num.parse_f64(spec[(if whole { 1u64 } else { 0u64 })..cut]) ?? 0.0, hi: std.num.parse_f64(spec[cut + 2..]) ?? 0.0, whole }
+}
+pub fn parts() -> Vec<Part> {
+    let out: Vec<Part> = []
+    for line in PARTS.lines() {
+        if line == "" { continue }
+        if !line.starts_with("  ") {
+            let cut = line.find(":") ?? 0
+            let head = line[0..cut].clone().split(" ")
+            out.push(Part { name: head[0].clone(), place: if head.len() > 1 { head[1].clone() } else { "" }, centre: head.len() > 2, says: plain(line[cut + 2..]), fields: [] })
+            continue
+        }
+        let w = line[2..].clone().split(" ")
+        let from = 5 + w[0].len() + w[1].len() + w[2].len()
+        let last = out.len() - 1
+        out[last].fields.push(Field { name: w[0].clone(), kind: read_kind(w[1]), or: w[2].clone(), says: plain(line[from..]) })
+    }
+    out
+}
+
+/// The table, read once for each command.
+pub struct Book { pub parts: Vec<Part> }
+pub fn Book.new() -> Book { Book { parts: parts() } }
+fn Book.find(b: Book, name: str) -> Option<u64> { for i in 0..b.parts.len() { if b.parts[i].name == name { break .Some(i) } } else { .None } }
+/// The fields that a layer or track with this voice shares with the others.
+pub fn Book.shared(b: Book, part: str, voice: str) -> Vec<Field> {
+    let centre = if voice != "" && b.find(voice) is .Some(i) { b.parts[i].centre } else { false }
+    [f.clone() for f in b.parts[b.find(part) ?? 0].fields if !(centre && f.name == "pan")]
+}
+/// The fields that a layer or track with this voice can have. Tracks take pitch and length from their steps.
+pub fn Book.fields(b: Book, part: str, voice: str) -> Vec<Field> {
+    let out = b.shared(part, voice)
+    if voice != "" && b.find(voice) is .Some(i) { for f in b.parts[i].fields { if part != "track" || (f.name != "hz" && f.name != "ms") { out.push(f.clone()) } } }
+    out
+}
+fn numeric(s: str) -> bool { (try std.num.parse_f64(s)).ok().is_some() }
+fn Kind.words(k: Kind) -> str {
+    match k {
+        .Text => "text", .Flag => "true or false", .Object => "an object", .List => "a list", .Pitch => "20 to 20000 Hz or a note such as \"C5\""
+        .Choice { all } => "${if numeric(all[0]) { "the number " } else { "" }}${std.text.join(all, "|")}", .Number { lo, hi, whole } => "${if whole { "a whole number " } else { "" }}${exact(lo.to_f32()).encode()} to ${exact(hi.to_f32()).encode()}"
+    }
+}
+
+const NOTES_AT: [u64; 7] = [9, 11, 0, 2, 4, 5, 7]
+/// MIDI number of a pitch in Hz or of a note such as "F#4". A4 is 440 Hz, C4 is middle C.
+pub fn midi_of(v: std.json.Value) -> Option<f64> {
+    if v.as_f64() is .Some(hz) { return if hz >= 20.0 && hz <= 20000.0 { .Some(69.0 + 12.0 * std.f64.log2(hz / 440.0)) } else { .None } }
+    let s = v.as_str() ?? ""
+    if s.len() < 2 || s.len() > 3 { return .None }
+    let c = s.byte(0) & 223
+    if c < 'A' || c > 'G' { return .None }
+    let up = if s.len() == 2 { 1 } else if s.byte(1) == '#' { 2 } else if s.byte(1) == 'b' { 0 } else { return .None }
+    let octave = s.byte(s.len() - 1)
+    if octave < '0' || octave > '9' { return .None }
+    let midi = ((octave - '0').to_u64() + 1) * 12 + NOTES_AT[(c - 'A').to_u64()] + up - 1
+    if midi < 16 || midi > 135 { .None } else { .Some(midi.to_f64()) }
+}
+pub fn hz_of(v: std.json.Value) -> f64 { v.as_f64() ?? 440.0 * std.f64.pow(2.0, ((midi_of(v) ?? 69.0) - 69.0) / 12.0) }
+
+/// Refuses fields that do not exist and values that make no sense. `at_place` names the thing in messages.
+pub fn sound_fields(v: std.json.Value, fields: [Field], at_place: str) fails { Fault } {
+    let .Object { keys, values } = v else { fail bad_value("$at_place must be an object, not ${v.encode()}", "") }
+    for i in 0..keys.len() {
+        let known = for f in fields { if f.name == keys.get(i) { break true } } else { false }
+        if !known { fail bad_value("$at_place: there is no field \"${keys.get(i)}\"", "Fields: ${std.text.join([f.name.clone() for f in fields], ", ")}") }
+    }
+    for f in fields {
+        let x = at(v, f.name)
+        if x.is_null() {
+            if f.or == "!" { fail bad_value("$at_place: \"${f.name}\" is missing", f.says) }
+            continue
+        }
+        let good = match f.kind {
+            .Text => x.is_str(), .Flag => x.is_bool(), .Object => x.is_object(), .List => x.is_array(), .Pitch => midi_of(x).is_some()
+            // A number among the choices must be written as one: 50, not "50".
+            .Choice { all } => if x.as_u64() is .Some(n) { all.contains("$n") } else { let s = x.as_str() ?? ""; all.contains(s) && !numeric(s) }
+            .Number { lo, hi, whole } => if x.as_f64() is .Some(n) { n >= lo && n <= hi && (!whole || x.as_u64().is_some()) } else { false }
+        }
+        if !good { fail bad_value("$at_place: \"${f.name}\" must be ${f.kind.words()}, not ${x.encode()}", f.says) }
+    }
+}
+fn bad_value(says: str, hint: str) -> Fault { Fault { code: "bad_value", says: says.clone(), hint: hint.clone() } }
+
+/// `v` with the default of every field it leaves out.
+pub fn filled(v: std.json.Value, fields: [Field]) -> std.json.Value {
+    let o = obj()
+    for f in fields {
+        let x = at(v, f.name)
+        if !x.is_null() { o = (move o).put(f.name, x) }
+        else if f.or != "-" && f.or != "!" { o = (move o).put(f.name, (try std.json.Value.parse(f.or)).ok() ?? text(f.or)) }
+    }
+    (move o).done()
+}
+pub fn num(v: std.json.Value, key: str) -> f64 { at(v, key).as_f64() ?? 0.0 }
+pub fn part(v: std.json.Value, key: str) -> f32 { num(v, key).to_f32() }
+
+/// The table as text for the guide.
+pub fn Book.print(b: Book, from: str, voices: bool) -> str {
+    let out = ""
+    for p in b.parts {
+        if voices != (p.place != "") || (!voices && p.name != from) { continue }
+        out.push("${p.name}${if p.place == "sound" { " (sounds only)" } else { "" }}: ${p.says}${if p.centre { " Always in the middle, so it takes no pan." } else { "" }}\n")
+        for f in p.fields {
+            let or = if f.or == "!" { ", required" } else if f.or == "-" { "" } else { ", default ${f.or}" }
+            out.push("  ${f.name} (${if f.kind is .Pitch { "pitch" } else { f.kind.words() }}$or): ${f.says}\n")
+        }
+    }
+    out
+}

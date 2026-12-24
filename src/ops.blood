@@ -1,0 +1,343 @@
+/// Every command, once. The CLI and the MCP server both call `run` and add nothing of their own.
+namespace blood_audio
+
+pub struct Reply { pub data: std.json.Value, pub picture: Option<Vec<u8>> = .None }
+
+/// Clips and what they measure.
+struct Heard { clips: Vec<Clip>, reports: Vec<Report> }
+/// One take to render, with targets that replace its own.
+struct Job { v: std.json.Value, music: bool, take: u64, takes: u64, lufs: Option<f32> = .None, peak: Option<f32> = .None }
+
+/// Every take of a sound or piece, or the one asked for.
+priv fn jobs_for(v: std.json.Value, music: bool, take: Option<u64>, takes: Option<u64>) -> Vec<Job> {
+    if music { return [Job { v: v.clone(), music, take: 1, takes: 1 }] }
+    let n = takes ?? takes_of(v)
+    [Job { v: v.clone(), music, take: i, takes: n } for i in 1..=n if take.is_none() || take == .Some(i)]
+}
+/// Renders and measures on all cores. The order stays.
+priv fn perform(jobs: Vec<Job>, book: Book) -> Heard needs { std.tasks.Tasks } {
+    let done = std.tasks.par_map_dynamic(jobs, 1) { j =>
+        let c = if j.music { play_music(j.v, book) } else { play_sound(j.v, j.take, book) }
+        c.takes = j.takes
+        if j.lufs.is_some() { c.aim.lufs = j.lufs }
+        if j.peak is .Some(p) { c.aim.peak = p }
+        let r = examine(c, allowed(j.v))
+        (c, r)
+    }
+    let out = Heard { clips: [], reports: [] }
+    for (c, r) in move done { out.clips.push(c); out.reports.push(r) }
+    out
+}
+
+priv fn wants(args: std.json.Value, key: str, most: u64) -> Option<u64> fails { Fault } {
+    let v = at(args, key)
+    if v.is_null() { return .None }
+    let n = v.as_u64() ?? 0
+    if n < 1 || n > most { fail bad("\"$key\" must be a whole number from 1 to $most, not ${v.encode()}") }
+    .Some(n)
+}
+
+/// Reads a .wav file, or renders the project or the part of it that is asked for.
+priv fn hear(args: std.json.Value, book: Book) -> Heard needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let path = word(args, "file")
+    let given = Aim { lufs: if at(args, "lufs").is_null() { .None } else { .Some(part(args, "lufs")) }, peak: if at(args, "peak").is_null() { -1.0 } else { part(args, "peak") } }
+    if is_wav(path) {
+        for k in ["id", "variation", "variations"] { if !at(args, k).is_null() { fail bad("\"$k\" is for projects, and $path is a .wav") } }
+        let c = read_wav(path, at(args, "loop").as_bool() ?? false, given)?
+        let r = examine(c, [])
+        return Heard { clips: [c], reports: [r] }
+    }
+    if !at(args, "loop").is_null() { fail bad("\"loop\" is for .wav files. A piece in a project has its own loop field") }
+    let p = load(path, book)?
+    let (take, takes) = (wants(args, "variation", 32)?, wants(args, "variations", 32)?)
+    let ids: Vec<str> = if word(args, "id") == "" { p.ids() } else { [word(args, "id")] }
+    let jobs: Vec<Job> = []
+    for id in ids {
+        let (v, music) = p.item(id)?
+        let more = jobs_for(v, music, take, takes)
+        if more.len() == 0 { fail Fault { code: "bad_argument", says: "\"$id\" has no variation ${take ?? 0}", hint: "It has ${takes ?? takes_of(v)}. Give variations as well to render more." } }
+        for j in move more {
+            j.lufs = given.lufs
+            if !at(args, "peak").is_null() { j.peak = .Some(given.peak) }
+            jobs.push(move j)
+        }
+    }
+    if jobs.len() == 0 { fail Fault { code: "empty", says: "$path has no sounds or music yet", hint: "Add some with edit. guide has an example." } }
+    perform(jobs, book)
+}
+fn is_wav(path: str) -> bool { path.ends_with(".wav") || path.ends_with(".WAV") }
+priv fn read_wav(path: str, looped: bool, aim: Aim) -> Clip needs { std.sys.Fs } fails { Fault } {
+    let body = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail Fault { code: "no_file", says: "cannot read $path" } }
+    let hint = "PCM of 8 to 32 bits or 32-bit float, with one or two channels, works."
+    let buf = try { audio.decode_wav(body)? } catch { audio.Error { detail } => fail Fault { code: "bad_wav", says: "$path: $detail", hint } }
+    if buf.sample_rate < 4000 || buf.sample_rate > 384000 { fail Fault { code: "bad_wav", says: "$path: a sample rate of ${buf.sample_rate} Hz makes no sense", hint } }
+    if !buf.all_finite() { fail Fault { code: "bad_wav", says: "$path holds values that are not numbers" } }
+    Clip { id: name_of(path), take: 1, takes: 1, music: false, looped, mono: wav_format(body).0 == 1, buf, aim }
+}
+
+fn name_of(path: str) -> str { let parts = path.split("/"); parts[parts.len() - 1].clone() }
+fn stem_of(path: str) -> str { let cut = path.rfind(".") ?? return path.clone(); if cut <= (path.rfind("/") ?? 0) { path.clone() } else { path[0..cut].clone() } }
+priv fn hash_of(body: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let all = std.hash.blake3(body)
+    for i in 0u64..16 { out.push_byte(std.enc.hex_digit_lower(all[i].to_u64() >> 4)); out.push_byte(std.enc.hex_digit_lower(all[i].to_u64() & 15)) }
+    out.to_str() ?? ""
+}
+/// The bytes of a .wav file. Dither comes from a fixed seed, so they never change.
+priv fn encode(buf: audio.Buffer, mono: bool, bits: u64) -> Vec<u8> fails { Fault } {
+    let one: Vec<f32> = if mono { [buf.samples[i * 2] for i in 0..buf.frames()] } else { [] }
+    try {
+        if mono { if bits == 24 { audio.encode_wav_mono_i24(one, buf.sample_rate)? } else { audio.encode_wav_mono_i16(one, buf.sample_rate)? } }
+        else if bits == 24 { audio.encode_wav_i24(buf)? } else { audio.encode_wav_i16(buf)? }
+    } catch { audio.Error { detail } => fail Fault { code: "bad_audio", says: "the audio cannot be written: $detail" } }
+}
+priv fn bits_of(args: std.json.Value) -> u64 fails { Fault } {
+    let v = at(args, "bits")
+    if v.is_null() { return 16 }
+    if v.as_u64() == .Some(16) || v.as_u64() == .Some(24) { v.as_u64() ?? 16 } else { fail bad("\"bits\" must be 16 or 24, not ${v.encode()}") }
+}
+
+pub fn run(log: Log, name: str, args: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { Fault } {
+    fits(args, tool(name)?)?
+    if name == "guide" { return Reply { data: obj().put("guide", text(guide())).done() } }
+    if name == "usage" { return Reply { data: log.sum(at(args, "days").as_f64())? } }
+    let book = Book.new()
+    let path = word(args, "file")
+    match name {
+        n if n == "open" => {
+            if at(args, "new").as_bool() == .Some(true) {
+                if (try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }) { fail Fault { code: "file_exists", says: "$path already exists", hint: "Leave out new to open it, or pick another name." } }
+                write_file(path, pretty(Project { name: if word(args, "name") == "" { name_of(stem_of(path)) } else { word(args, "name") }, sounds: [], music: [] }.json()))?
+            } else if word(args, "name") != "" { fail bad("open: \"name\" goes with new. Use edit with {\"do\": \"project\", \"name\": ...}") }
+            Reply { data: summary(path, load(path, book)?, book) }
+        }
+        n if n == "edit" => edit(path, items(at(args, "changes")), at(args, "dry").as_bool() ?? false, book)?
+        n if n == "inspect" && !is_wav(path) && word(args, "id") == "" => {
+            if !at(args, "loop").is_null() { fail bad("\"loop\" is for .wav files. A piece in a project has its own loop field") }
+            Reply { data: summary(path, load(path, book)?, book) }
+        }
+        n if n == "inspect" => inspect(args, book)?
+        n if n == "validate" || n == "qa" => {
+            let h = hear(args, book)?
+            let found = h.findings()
+            let o = tally(obj().put("file", text(path)).put("clips", count(h.clips.len())), found).put("findings", list([f.json() for f in found]))
+            if name == "qa" { o = (move o).put("measurements", list([h.reports[i].json(h.clips[i]) for i in 0..h.clips.len()])) }
+            Reply { data: (move o).done() }
+        }
+        n if n == "render" => render(args, book)?
+        n if n == "visualize" => {
+            let width = at(args, "width")
+            if !width.is_null() && !((width.as_u64() ?? 0) >= 640 && (width.as_u64() ?? 0) <= 4096) { fail bad("\"width\" must be a whole number from 640 to 4096, not ${width.encode()}") }
+            let h = hear(args, book)?
+            if h.clips.len() > 48 { fail bad("${h.clips.len()} clips are too many for one picture. Pick one with id") }
+            let title = "${name_of(path)}${if word(args, "id") == "" { "" } else { "  ${word(args, "id")}" }}  ${h.clips.len()} clips"
+            let shot = draw(title, h.clips, h.reports, width.as_u64() ?? 1280)
+            let png = try { image.png_encode(shot)? } catch { _ => fail Fault { code: "bad_image", says: "the picture cannot be encoded" } }
+            let o = obj().put("file", text(path))
+            if word(args, "out") != "" { write_file(word(args, "out"), png)?; o = (move o).put("picture", text(word(args, "out"))) }
+            let found = h.findings()
+            o = tally((move o).put("width", count(shot.w.to_u64())).put("height", count(shot.h.to_u64())), found).put("findings", list([f.json() for f in found]))
+                .put("clips", list([obj().put("clip", text(h.clips[i].label())).put("lufs", h.reports[i].json(h.clips[i]).get("lufs") ?? .Null).put("true_peak", h.reports[i].json(h.clips[i]).get("true_peak") ?? .Null).done() for i in 0..h.clips.len()]))
+            Reply { data: (move o).done(), picture: .Some(move png) }
+        }
+        n if n == "play" => play(args, book)?
+        _ => export(args, book)?
+    }
+}
+priv fn Heard.findings(h: Heard) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    for r in h.reports { for f in r.findings { out.push(Finding { level: f.level.clone(), code: f.code.clone(), clip: f.clip.clone(), says: f.says.clone(), hint: f.hint.clone() }) } }
+    out
+}
+
+/// What is in a project, without rendering it.
+priv fn summary(path: str, p: Project, book: Book) -> std.json.Value {
+    let sounds: Vec<std.json.Value> = []
+    for v in p.sounds {
+        let s = filled(v, book.fields("sound", ""))
+        sounds.push(obj().put("id", at(s, "id")).put("variations", at(s, "variations")).put("channels", at(s, "channels")).put("lufs", at(s, "lufs")).put("layers", list([obj().put("id", at(l, "id")).put("voice", at(l, "voice")).done() for l in items(at(s, "layers"))])).done())
+    }
+    let music: Vec<std.json.Value> = []
+    for v in p.music {
+        let m = filled(v, book.fields("music", ""))
+        let seconds = 240.0 / num(m, "bpm") * num(m, "beats") / 4.0 * num(m, "bars") + (if at(m, "loop").as_bool() ?? true { 0.0 } else { num(m, "tail") })
+        music.push(obj().put("id", at(m, "id")).put("bpm", at(m, "bpm")).put("key", text("${word(m, "key")} ${word(m, "scale")}")).put("bars", at(m, "bars")).put("loop", at(m, "loop")).put("seconds", about(seconds.to_f32())).put("lufs", at(m, "lufs"))
+            .put("tracks", list([obj().put("id", at(t, "id")).put("voice", at(t, "voice")).done() for t in items(at(m, "tracks"))])).done())
+    }
+    obj().put("file", text(path)).put("name", text(p.name)).put("sample_rate", count(48000)).put("hash", text(hash_of(p.json().encode()))).put("sounds", list(sounds)).put("music", list(music)).done()
+}
+priv fn inspect(args: std.json.Value, book: Book) -> Reply needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let path = word(args, "file")
+    let h = hear(args, book)?
+    let measured = [h.reports[i].json(h.clips[i]) for i in 0..h.clips.len()]
+    if is_wav(path) {
+        let body = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail Fault { code: "no_file", says: "cannot read $path" } }
+        return Reply { data: merged(obj().put("file", text(path)).put("bytes", count(body.len())).put("bits", count(wav_format(body).1)).put("hash", text(hash_of(body))).done(), measured[0]) }
+    }
+    let (v, music) = load(path, book)?.item(word(args, "id"))?
+    let kind = if music { "music" } else { "sound" }
+    let all = filled(v, book.fields(kind, ""))
+    let key = if music { "tracks" } else { "layers" }
+    let inside = [filled(x, book.fields(if music { "track" } else { "layer" }, word(x, "voice"))) for x in items(at(all, key))]
+    Reply { data: obj().put("file", text(path)).put("kind", text(kind)).put(kind, merged(all, obj().put(key, list(inside)).done())).put("clips", list(measured)).done() }
+}
+/// Channels and bits of a .wav file. The format chunk need not come first.
+priv fn wav_format(body: [u8]) -> (u64, u64) {
+    let k: u64 = 12
+    while k + 24 <= body.len() {
+        if body[k] == 'f' && body[k + 1] == 'm' && body[k + 2] == 't' { return (std.bytes.load_u16_le(body, k + 10).to_u64(), std.bytes.load_u16_le(body, k + 22).to_u64()) }
+        let n = std.bytes.load_u32_le(body, k + 4).to_u64()
+        k += 8 + n + (n & 1)
+    }
+    (0, 0)
+}
+
+/// Does the changes in order. The file is written once, when all of them are done and the project still makes sense.
+priv fn edit(path: str, changes: [std.json.Value], dry: bool, book: Book) -> Reply needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let p = load(path, book)?
+    let old = load(path, book)?
+    if changes.len() == 0 { fail bad("edit: \"changes\" is empty") }
+    let touched: Vec<str> = []
+    for i in 0..changes.len() {
+        try {
+            let id = p.change(changes[i], book)?
+            p.sound(book)?
+            if id != "" && !touched.contains(id) { touched.push(id) }
+        } catch { Fault { code, says, hint } => fail Fault { code, says: if changes.len() > 1 { "change ${i + 1} of ${changes.len()}: $says. Nothing was changed" } else { says }, hint } }
+    }
+    let jobs: Vec<Job> = []
+    let split: u64 = 0
+    for late in [false, true] {
+        split = jobs.len()
+        for id in touched { if (if late { try p.item(id) } else { try old.item(id) }).ok() is .Some(found) { for j in move jobs_for(found.0, found.1, .None, .None) { jobs.push(move j) } } }
+    }
+    let all = perform(jobs, book)
+    let (before, now) = (Heard { clips: [], reports: [] }, Heard { clips: [], reports: [] })
+    let k: u64 = 0
+    for c in move all.clips { if k < split { before.clips.push(c) } else { now.clips.push(c) }; k += 1 }
+    k = 0
+    for r in move all.reports { if k < split { before.reports.push(r) } else { now.reports.push(r) }; k += 1 }
+    if !dry { write_file(path, pretty(p.json()))? }
+    let (was, is) = (before.findings(), now.findings())
+    let fresh = [f.json() for f in is if !(for b in was { if f.same(b) { break true } } else { false })]
+    let fixed_ones = [f.json() for f in was if !(for b in is { if f.same(b) { break true } } else { false })]
+    let moved: Vec<std.json.Value> = []
+    for i in 0..now.clips.len() {
+        let c = now.clips[i]
+        let to = now.reports[i].json(c)
+        let from = for k in 0..before.clips.len() { if before.clips[k].id == c.id && before.clips[k].take == c.take { break before.reports[k].json(before.clips[k]) } } else { std.json.Value.Null }
+        let o = obj().put("clip", text(c.label()))
+        for k in ["seconds", "lufs", "true_peak"] { o = (move o).put(k, if from.is_null() || at(from, k) == at(to, k) { at(to, k) } else { list([at(from, k), at(to, k)]) }) }
+        moved.push((move o).done())
+    }
+    let o = obj().put("file", text(path)).put("dry", flag(dry)).put("hash", text(hash_of(p.json().encode()))).put("changed", list([text(t) for t in touched]))
+    Reply { data: tally(move o, is).put("new_findings", list(fresh)).put("fixed_findings", list(fixed_ones)).put("clips", list(moved)).done() }
+}
+priv fn Finding.same(a: Finding, b: Finding) -> bool { a.code == b.code && a.clip == b.clip }
+priv fn allowed(v: std.json.Value) -> Vec<str> { [a.as_str() ?? "" for a in items(at(v, "allow"))] }
+priv fn render(args: std.json.Value, book: Book) -> Reply needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let path = word(args, "file")
+    if is_wav(path) { fail bad("render: $path is a .wav already") }
+    let bits = bits_of(args)?
+    let h = hear(args, book)?
+    let stems_too = at(args, "stems").as_bool() ?? false
+    let out = if word(args, "out") == "" { "${stem_of(path)}-wav" } else { word(args, "out") }
+    if is_wav(out) && (h.clips.len() > 1 || stems_too) { fail Fault { code: "bad_argument", says: "${if stems_too { "stems are" } else { "${h.clips.len()} files are" }} too many for one .wav name", hint: "Give a folder, or pick one with id and variation." } }
+    let files: Vec<std.json.Value> = []
+    for i in 0..h.clips.len() {
+        let c = h.clips[i]
+        let body = encode(c.buf, c.mono, bits)?
+        let file = if is_wav(out) { out.clone() } else { std.path.join(out, "${c.label()}.wav") }
+        write_file(file, body)?
+        files.push(merged(obj().put("file", text(file)).put("bytes", count(body.len())).put("hash", text(hash_of(body))).done(), h.reports[i].json(c)))
+    }
+    let o = tally(obj().put("folder", text(if is_wav(out) { folder(out) } else { out })).put("files", list(files)), h.findings()).put("findings", list([f.json() for f in h.findings()]))
+    if stems_too { o = (move o).put("stems", list(write_stems(path, h.clips, out, bits, book)?)) }
+    Reply { data: (move o).done() }
+}
+/// All stems of a clip get the same gain, low enough that neither they nor their sum clip.
+priv fn write_stems(path: str, clips: [Clip], out: str, bits: u64, book: Book) -> Vec<std.json.Value> needs { std.sys.Fs } fails { Fault } {
+    let p = load(path, book)?
+    let rows: Vec<std.json.Value> = []
+    for c in clips {
+        let (v, music) = p.item(c.id)?
+        let all = stems(v, c.take, music, book)
+        let sum: Vec<f32> = []
+        let top: f32 = 0.0
+        for s in all { for i in 0..s.buf.samples.len() { if i >= sum.len() { sum.push(0.0) }; sum[i] += s.buf.samples[i]; top = top.max(s.buf.samples[i].abs()) } }
+        for x in sum { top = top.max(x.abs()) }
+        let gain: f32 = if top > 0.9 { 0.9 / top } else { 1.0 }
+        for s in move all {
+            for x in mut s.buf.samples { x *= gain }
+            let file = std.path.join(out, "${c.label()}.stem-${s.name}.wav")
+            let body = encode(s.buf, false, bits)?
+            write_file(file, body)?
+            rows.push(obj().put("file", text(file)).put("clip", text(c.label())).put("stem", text(s.name)).put("gain_db", about(audio.lin_to_db(gain.to_f64()))).put("hash", text(hash_of(body))).done())
+        }
+    }
+    rows
+}
+
+/// Hands a .wav to the sound server of the machine. No sound library is linked, so everything else works without one.
+priv fn play(args: std.json.Value, book: Book) -> Reply needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { Fault } {
+    let path = word(args, "file")
+    let times = wants(args, "times", 20)? ?? 1
+    let one = args.clone()
+    if !is_wav(path) {
+        let ids = load(path, book)?.ids()
+        if word(args, "id") == "" && ids.len() > 1 { fail Fault { code: "bad_argument", says: "play: which one? Give \"id\"", hint: "There is: ${std.text.join(ids, ", ")}" } }
+        if at(args, "variation").is_null() { one = merged(one, obj().put("variation", count(1)).done()) }
+    }
+    let c = hear(merged(one, obj().put("times", .Null).done()), book)?.clips[0]
+    let seconds = c.buf.frames().to_f64() * times.to_f64() / c.buf.sample_rate.to_f64()
+    if seconds > 600.0 { fail bad("play: ${fixed(seconds.to_f32(), 0)} seconds are too long. 600 is the most") }
+    let samples: Vec<f32> = []
+    for _ in 0..times { for x in c.buf.samples { samples.push(x) } }
+    let found = for (name, extra) in [("pw-play", ""), ("paplay", ""), ("aplay", "-q")] { if std.sys.which(name, .BinaryOnly) is .Some(p) { break Option.Some((p, name.clone(), extra.clone())) } } else { .None }
+    let .Some(player) = found else { fail Fault { code: "no_player", says: "there is no pw-play, paplay or aplay on this machine", hint: "render, visualize and qa work without one." } }
+    let (program, name, extra) = player
+    let runtime = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? "/tmp"
+    let file = std.path.join(runtime, "blood-audio-${std.sys.Process.pid()}.wav")
+    write_file(file, encode(audio.Buffer { sample_rate: c.buf.sample_rate, samples }, false, 16)?)?
+    let cmd = std.sys.command(program)
+    if extra != "" { cmd.args.push(extra) }
+    cmd.args.push(file.clone())
+    cmd.timeout_ns = ((seconds + 5.0) * 1000000000.0).to_u64()
+    let done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    try { std.sys.Fs.remove(file)? } catch { std.sys.IoError { .. } => () }
+    let hint = "This machine may have no sound device or no running sound server. render, visualize and qa work without one."
+    if done.is_none() { fail Fault { code: "no_device", says: "$name could not play it", hint } }
+    Reply { data: obj().put("played", text(c.label())).put("seconds", about(seconds.to_f32())).put("times", count(times)).put("player", text(name)).done() }
+}
+
+/// A folder that a web page can load: files, what they are, and the player.
+priv fn export(args: std.json.Value, book: Book) -> Reply needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let path = word(args, "file")
+    if is_wav(path) { fail bad("export: $path is a .wav, not a project") }
+    let out = word(args, "out")
+    let bits = bits_of(args)?
+    let h = hear(obj().put("file", text(path)).done(), book)?
+    let p = load(path, book)?
+    let (sounds, music) = (obj(), obj())
+    let total: u64 = 0
+    for id in p.ids() {
+        let files: Vec<std.json.Value> = []
+        for c in h.clips {
+            if c.id != id { continue }
+            let body = encode(c.buf, c.mono, bits)?
+            write_file(std.path.join(out, "${c.label()}.wav"), body)?
+            total += body.len()
+            files.push(obj().put("file", text("${c.label()}.wav")).put("seconds", exact(c.buf.frames().to_f32() / 48000.0)).put("bytes", count(body.len())).put("hash", text(hash_of(body))).done())
+        }
+        let (v, is_music) = p.item(id)?
+        let o = obj().put("files", list(files))
+        if is_music {
+            let m = filled(v, book.fields("music", ""))
+            music = (move music).put(id, (move o).put("loop", at(m, "loop")).put("bpm", at(m, "bpm")).put("beats", at(m, "beats")).put("bars", at(m, "bars")).done())
+        } else { sounds = (move sounds).put(id, (move o).put("channels", at(filled(v, book.fields("sound", "")), "channels")).done()) }
+    }
+    let manifest = obj().put("format", text("blood-audio")).put("version", count(1)).put("name", text(p.name)).put("sample_rate", count(48000)).put("sounds", (move sounds).done()).put("music", (move music).done()).done()
+    write_file(std.path.join(out, "manifest.json"), pretty(manifest))?
+    write_file(std.path.join(out, "blood-audio.js"), PLAYER)?
+    Reply { data: tally(obj().put("folder", text(out)).put("files", count(h.clips.len() + 2)).put("bytes", count(total)), h.findings()).put("findings", list([f.json() for f in h.findings()])).put("manifest", manifest).done() }
+}

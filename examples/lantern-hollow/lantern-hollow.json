@@ -1,0 +1,160 @@
+{
+  "name": "Lantern Hollow",
+  "sounds": [
+    {
+      "id": "step",
+      "variations": 5,
+      "vary": {"pitch":1.5,"gain":3,"time":10,"bright":0.15},
+      "channels": 1,
+      "lufs": -24,
+      "layers": [
+        {"id":"heel","voice":"tap","hz":170,"to":75,"ms":95,"click":0.35},
+        {"id":"sole","voice":"strike","material":"felt","hz":240,"ms":90,"bright":0.3,"at":6,"gain":-2},
+        {"id":"gravel","voice":"scrape","hz":1500,"to":800,"ms":120,"at":18,"gain":-9}
+      ]
+    },
+    {
+      "id": "blade_hit",
+      "variations": 3,
+      "vary": {"pitch":1,"gain":2,"time":5},
+      "lufs": -20,
+      "room": 0.2,
+      "layers": [
+        {"id":"clang","voice":"strike","material":"metal","hz":740,"ms":520,"bright":0.7,"pan":0.15,"gain":-5},
+        {"id":"ring","voice":"strike","material":"bell","hz":1180,"ms":700,"bright":0.4,"pan":-0.2,"gain":-10},
+        {"id":"weight","voice":"tap","hz":260,"to":90,"ms":190,"click":0.2,"gain":-2},
+        {"id":"grit","voice":"brush","hz":3800,"ms":70,"gain":-6}
+      ]
+    },
+    {
+      "id": "bolt",
+      "variations": 3,
+      "seconds": 0.7,
+      "vary": {"pitch":2,"gain":2,"time":6},
+      "lufs": -18,
+      "room": 0.15,
+      "layers": [
+        {
+          "id": "zap",
+          "voice": "chip",
+          "wave": "pulse",
+          "duty": 25,
+          "hz": 1500,
+          "ms": 260,
+          "slide": -31,
+          "decay": 160,
+          "sustain": 0.25,
+          "release": 60
+        },
+        {"id":"core","voice":"chip","wave":"triangle","hz":750,"ms":300,"slide":-26,"gain":-2,"release":70},
+        {"id":"trail","voice":"air","hz":5200,"to":700,"ms":420,"q":2.2,"pan":-0.35,"pan_to":0.35,"gain":-6}
+      ]
+    },
+    {
+      "id": "coin",
+      "variations": 2,
+      "seconds": 0.55,
+      "vary": {"pitch":0.6,"gain":1},
+      "channels": 1,
+      "lufs": -20,
+      "layers": [
+        {"id":"first","voice":"chip","duty":50,"hz":"D6","ms":60,"release":12},
+        {"id":"second","voice":"chip","duty":50,"hz":"A6","ms":200,"at":62,"decay":130,"sustain":0.2,"release":120},
+        {"id":"shimmer","voice":"chime","hz":"D7","ms":420,"at":62,"gain":-10}
+      ]
+    },
+    {
+      "id": "ui_confirm",
+      "lufs": -21,
+      "layers": [
+        {"id":"tick","voice":"tap","hz":520,"to":300,"ms":40,"click":0.6,"gain":-6},
+        {"id":"low","voice":"chime","hz":"A5","ms":260,"pan":-0.15,"gain":-4},
+        {"id":"high","voice":"chime","hz":"E6","ms":420,"at":70,"pan":0.15,"gain":-4}
+      ]
+    },
+    {
+      "id": "chest_open",
+      "lufs": -19,
+      "room": 0.3,
+      "layers": [
+        {"id":"latch","voice":"strike","material":"metal","hz":900,"ms":90,"gain":-12},
+        {"id":"lid","voice":"strike","material":"wood","hz":150,"ms":260,"at":45,"gain":-1},
+        {"id":"creak","voice":"scrape","hz":420,"to":900,"ms":340,"at":70,"gain":-12},
+        {"id":"glow-1","voice":"glass","hz":"D5","ms":500,"at":300,"pan":-0.3,"gain":-8},
+        {"id":"glow-2","voice":"glass","hz":"F5","ms":500,"at":390,"pan":-0.1,"gain":-8},
+        {"id":"glow-3","voice":"glass","hz":"A5","ms":500,"at":480,"pan":0.1,"gain":-8},
+        {"id":"glow-4","voice":"glass","hz":"D6","ms":900,"at":570,"pan":0.3,"gain":-7}
+      ]
+    }
+  ],
+  "music": [
+    {
+      "id": "theme",
+      "bpm": 126,
+      "key": "D",
+      "scale": "dorian",
+      "bars": 8,
+      "tail": 3,
+      "swing": 54,
+      "space": 1.8,
+      "pump": -2,
+      "lufs": -17,
+      "tracks": [
+        {
+          "id": "lead",
+          "voice": "chip",
+          "duty": 25,
+          "octave": 5,
+          "gain": -7,
+          "room": 0.25,
+          "release": 60,
+          "steps": "5~~.8~~.7.5.3~~. | 4~~.6~~.8~~.6.4. | 5~~.8~~.9.a~~.9. | 9~~~7~~~....5.7. | 8~~.a~~.9.8.5~~. | 7~~.5~~.3~~.5.7. | 6~~.8~~.b~~.9.8. | 7~~~9~~~6~~~...."
+        },
+        {
+          "id": "lute",
+          "voice": "string",
+          "octave": 4,
+          "gain": -3,
+          "pan": -0.25,
+          "bright": 0.6,
+          "room": 0.3,
+          "steps": "1.5.8.5.a.8.5.3. | 4.6.8.6.b.8.6.4. | 1.5.8.5.a.8.5.3. | 7.9.b.9.e.b.9.7. | 1.5.8.5.a.8.5.3. | 3.5.7.5.a.7.5.3. | 4.6.8.6.b.8.6.4. | 7.9.b.9.e.b.9.7."
+        },
+        {
+          "id": "choir",
+          "voice": "choir",
+          "octave": 3,
+          "chord": "triad",
+          "gain": -13,
+          "vowel": "o",
+          "vowel_to": "a",
+          "attack": 220,
+          "release": 500,
+          "length": 1,
+          "steps": "1~~~~~~~~~~~~~~~ | 4~~~~~~~~~~~~~~~ | 1~~~~~~~~~~~~~~~ | 7~~~~~~~~~~~~~~~ | 1~~~~~~~~~~~~~~~ | 3~~~~~~~~~~~~~~~ | 4~~~~~~~~~~~~~~~ | 7~~~~~~~~~~~~~~~"
+        },
+        {
+          "id": "sparkle",
+          "voice": "mallet",
+          "material": "glass",
+          "octave": 6,
+          "from": 5,
+          "gain": -12,
+          "pan": 0.35,
+          "room": 0.5,
+          "steps": "......5.......8. | ......7.......5. | ......6.......8. | ......9.....7..."
+        },
+        {
+          "id": "bass",
+          "voice": "bass",
+          "octave": 2,
+          "gain": -5,
+          "steps": "1~~...1.1~~.5~.. | 4~~...4.4~~.8~.. | 1~~...1.1~~.5~.. | 7~~...7.7~~.4~.. | 1~~...1.1~~.5~.. | 3~~...3.3~~.7~.. | 4~~...4.4~~.6~.. | 7~~...7.7~~.5~.."
+        },
+        {"id":"kick","voice":"drum","role":"kick","gain":-3,"steps":"x.....x.x......."},
+        {"id":"rim","voice":"drum","role":"rim","gain":-7,"pan":0.1,"steps":"....x.......x..o"},
+        {"id":"hat","voice":"drum","role":"hat","gain":-10,"pan":-0.15,"steps":"o.x.o.x.o.x.o.xo"}
+      ]
+    }
+  ]
+}
