@@ -4,9 +4,9 @@ Lock {
       name: "audio"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.22"
-      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
-      hash: "blake3:38034f215e7314d0dd028c9344d30dd56cda56bb25d8ff82270551a1d402993d"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:43a1cf608609f4accbab0197e4b9e4a548ef34dc8e6a190d2a3a0041d9393ea2"
       path: "pkg/audio"
       caps: [.Fs]
     }
@@ -14,9 +14,9 @@ Lock {
       name: "audio.sfx"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.22"
-      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
-      hash: "blake3:2f37e976c9a98427b054cd626a1372c6c3819eb1b6d1599ab741d32130f42b84"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:08615685de75ec9e8929caa384e9280e24872744c96f20a1bb377ea4f5d28939"
       path: "pkg/audio/sfx"
       deps: ["audio"]
       caps: [.Fs]
@@ -25,9 +25,9 @@ Lock {
       name: "image"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.22"
-      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
-      hash: "blake3:6e666691341a1532843ef5886159b703fc119ce0335d5c1684ff2fca79112ba9"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:20870c8acdd0f00938df9b12731d0baee38de3d8118a78e5c5dbd4322fcd6bea"
       path: "pkg/image"
     }
   ]
