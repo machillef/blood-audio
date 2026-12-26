@@ -9,7 +9,10 @@ pub const PLAYER: str = r#"// Plays a folder written by blood-audio export. No d
 //
 // Browsers stay silent until resume() runs inside a click or key press.
 
-export async function loadBank(base, { context = new AudioContext(), output = context.destination } = {}) {
+export async function loadBank(base, {
+  context = new AudioContext(), output = context.destination, preload = true,
+  limit = 32, seed = 1, protect = true
+} = {}) {
   const root = base.endsWith("/") ? base : base + "/";
   const get = async (name) => {
     const answer = await fetch(root + name);
@@ -17,62 +20,229 @@ export async function loadBank(base, { context = new AudioContext(), output = co
     return answer;
   };
   const manifest = await (await get("manifest.json")).json();
-  const load = async (entries) =>
-    new Map(await Promise.all(Object.entries(entries).map(async ([id, entry]) =>
-      [id, { ...entry, last: -1, buffers: await Promise.all(entry.files.map(async (f) => context.decodeAudioData(await (await get(f.file)).arrayBuffer()))) }])));
-  const [sounds, pieces] = await Promise.all([load(manifest.sounds), load(manifest.music)]);
-  let current = null;
+  if (manifest.format !== "blood-audio" || manifest.version !== 1) throw new Error("Unsupported audio bank");
+  if (!Number.isInteger(limit) || limit < 1) throw new Error("Invalid voice limit");
+  const table = entries => new Map(Object.entries(entries).map(([id,e]) => [id,{...e}]));
+  const sounds = table(manifest.sounds), pieces = table(manifest.music);
+  for (const e of sounds.values()) {
+    e.bus ??= "sfx";
+    if (!Number.isInteger(e.polyphony) || e.polyphony < 1) e.polyphony = 16;
+  }
+  const entries = [...sounds, ...pieces];
+  const active = new Set(), musicVoices = new Set(), groups = new Map();
+  let current = [];
+  const master = new GainNode(context, {gain: 1});
+  if (protect && typeof DynamicsCompressorNode !== "undefined") {
+    const compressor = new DynamicsCompressorNode(context, {threshold:-6, knee:4, ratio:12, attack:0.002, release:0.15});
+    master.connect(compressor);
+    // The compressor has an attack time. Catch even the first transient.
+    const peak = 10 ** (-1.5/20);
+    compressor.connect(new WaveShaperNode(context, {curve:new Float32Array([-peak,-0.5,0,0.5,peak])})).connect(output);
+  } else master.connect(output);
+  function group(id) {
+    if (id === "master") return master;
+    if (!groups.has(id)) {
+      const node = new GainNode(context, {gain:1});
+      node.connect(id === "music" || id === "sfx" ? master : group("sfx"));
+      groups.set(id, node);
+    }
+    return groups.get(id);
+  }
+  const musicInput = new GainNode(context, {gain:1});
+  musicInput.connect(group("music"));
+  async function load(ids = true) {
+    if (ids === false) return;
+    const selected = ids === true ? null : new Set(Array.isArray(ids) ? ids : [ids]);
+    if (selected) for (const id of selected) {
+      if (!entries.some(([key, e]) => key === id || (e.bus || "music") === id)) throw new Error(`Unknown group or id ${id}`);
+    }
+    await Promise.all(entries.map(async ([id, e]) => {
+      if (selected && !selected.has(id) && !selected.has(e.bus || "music")) return;
+      if (e.buffers) return;
+      e.loading ??= Promise.all(e.files.map(async f => context.decodeAudioData(await (await get(f.file)).arrayBuffer())));
+      try { e.buffers = await e.loading; } finally { delete e.loading; }
+    }));
+  }
+  await load(preload);
+  const level = (param, when) => {
+    if (param.cancelAndHoldAtTime) param.cancelAndHoldAtTime(when);
+    else {
+      const value = param.value;
+      param.cancelScheduledValues(when);
+      param.setValueAtTime(value, when);
+    }
+  };
+  function duck() {
+    const now = context.currentTime, param = musicInput.gain;
+    const voices = [...active].filter(v => v.duck && v.end > Math.max(now,v.at));
+    level(param, now);
+    const times = new Set([now]);
+    for (const v of voices) { if (v.at > now) times.add(v.at); if (Number.isFinite(v.end)) times.add(v.end); }
+    const sorted = [...times].sort((a,b) => a-b);
+    let last = param.value;
+    for (const [i,t] of sorted.entries()) {
+      const db = Math.max(0,...voices.filter(v => v.at <= t && v.end > t).map(v => v.duck));
+      const target = 10 ** (-db / 20);
+      if (target === last && i) continue;
+      if (i) param.setValueAtTime(last,t);
+      param.linearRampToValueAtTime(target,Math.min(t+(target < last ? 0.01 : 0.15),sorted[i+1] ?? Infinity));
+      last = target;
+    }
+  }
 
-  function start(buffer, { volume = 1, rate = 1, pan = 0, loop = false, when = 0, fade = 0, to = output } = {}) {
+  function start(buffer, { volume = 1, rate = 1, pan = 0, loop = false, when = 0, fade = 0,
+    to = master, distance = 1, position, offset = 0, loopStart = 0, loopEnd = 0 } = {}) {
     const at = Math.max(when, context.currentTime);
-    const source = new AudioBufferSourceNode(context, { buffer, loop, playbackRate: rate });
+    if (!(rate > 0) || fade < 0 || volume < 0) throw new Error("Invalid playback parameters");
+    volume /= Math.max(1,distance);
+    const source = new AudioBufferSourceNode(context, { buffer, loop, loopStart, loopEnd, playbackRate: rate });
     const gain = new GainNode(context, { gain: fade ? 0 : volume });
     if (fade) gain.gain.setValueAtTime(0, at).linearRampToValueAtTime(volume, at + fade);
-    const last = pan ? source.connect(new StereoPannerNode(context, { pan })) : source;
+    const last = position ? source.connect(new PannerNode(context, {
+      positionX:position[0],positionY:position[1],positionZ:position[2],distanceModel:"inverse"
+    })) : pan || buffer.numberOfChannels === 1 ? source.connect(new StereoPannerNode(context, { pan })) : source;
     last.connect(gain).connect(to);
-    source.start(at);
+    source.start(at,offset);
     return {
-      source,
+      source, at, end:loop ? Infinity : at + ((buffer.duration ?? Infinity) - offset) / rate,
       gain: gain.gain,
-      stop(seconds = 0.02) {
-        const now = context.currentTime;
-        gain.gain.cancelScheduledValues(now);
-        gain.gain.setValueAtTime(gain.gain.value, now);
-        gain.gain.linearRampToValueAtTime(0, now + seconds);
-        source.stop(now + seconds);
+      stop(seconds = 0.02, when = context.currentTime) {
+        const t = Math.max(context.currentTime,when);
+        if (this.end <= t || this.stopAt <= t && this.end <= t+seconds) return;
+        this.stopAt = t;
+        this.end = Math.min(this.end, t < at ? t : t+seconds);
+        level(gain.gain,t);
+        gain.gain.linearRampToValueAtTime(0,this.end);
+        source.stop(this.end);
+        if (this.duck) duck();
       },
     };
   }
   const find = (map, id) => {
     const found = map.get(id);
     if (!found) throw new Error(`blood-audio: there is no "${id}" in ${manifest.name}`);
+    if (!found.buffers) throw new Error(`Load "${id}" with await bank.load(id) first`);
     return found;
   };
+  function boundary(unit = "bar", after = context.currentTime) {
+    if (!current.length) return after;
+    const {at, piece, source, rate, offset} = [...musicVoices].findLast(v => v.at <= after && after < v.end) ?? current[0];
+    const time = (Math.max(at,after)-at)*rate + offset;
+    const duration = source.loop && source.loopEnd || source.buffer.duration;
+    const local = source.loop && time >= duration
+      ? source.loopStart + (time-duration) % (duration-source.loopStart)
+      : Math.min(time,duration);
+    const sections = piece.sections ?? [{frame:0,bpm:piece.bpm}];
+    const i = sections.findLastIndex(s => s.frame / manifest.sample_rate <= local);
+    const section = sections[i], from = section.frame / manifest.sample_rate;
+    const step = 60 / section.bpm * (unit === "beat" ? 1 : piece.beats);
+    const next = Math.min(from + Math.ceil((local-from)/step - 1e-8)*step,
+      sections[i+1] ? sections[i+1].frame / manifest.sample_rate : duration);
+    return Math.max(at,after) + (next-local)/rate;
+  }
 
   return {
-    manifest,
-    context,
+    manifest, context, load, boundary,
+    volume(bus, value, fade = 0.02) {
+      const param = group(bus).gain, now = context.currentTime;
+      level(param,now);
+      param.linearRampToValueAtTime(value,now+fade);
+    },
+    mute(bus, muted = true) {
+      const node = group(bus);
+      if (muted) { node.beforeMute ??= node.gain.value; this.volume(bus,0); }
+      else { this.volume(bus,node.beforeMute ?? 1); delete node.beforeMute; }
+    },
     resume: () => context.resume(),
     /** Plays a variation of a sound, never the same twice in a row. Options: volume, rate, pan, when, to (a node), variation. */
     play(id, { variation, ...options } = {}) {
       const sound = find(sounds, id);
       const n = sound.buffers.length;
-      let pick = variation === undefined ? Math.floor(Math.random() * n) : variation - 1;
-      if (variation === undefined && n > 1 && pick === sound.last) pick = (pick + 1) % n;
-      if (!sound.buffers[pick]) throw new Error(`blood-audio: "${id}" has no variation ${variation}`);
+      const at = Math.max(context.currentTime,options.when ?? 0);
+      if (variation !== undefined && !sound.buffers[variation-1]) throw new Error(`blood-audio: "${id}" has no variation ${variation}`);
+      if (sound.cooldown) {
+        const gap = sound.cooldown/1000;
+        sound.starts = (sound.starts ?? []).filter(t => t > context.currentTime - gap);
+        if (sound.starts.some(t => Math.abs(at-t) < gap)) return null;
+      }
+      // Resolve each overlap by priority, then by oldest start time, regardless of booking order.
+      const candidate = {id,at,priority:sound.priority ?? 50,duck:sound.duck};
+      const victimAt = t => {
+        const busy = [...active].filter(v => v.at <= t && t < v.end && t < (v.stolenAt ?? Infinity));
+        const same = busy.filter(v => v.id === id);
+        if (same.length < sound.polyphony && busy.length < limit) return null;
+        const pool = same.length >= sound.polyphony ? same : busy;
+        return [...pool,candidate].reduce((a,b) =>
+          a.priority < b.priority || (a.priority === b.priority && a.at <= b.at) ? a : b);
+      };
+      const steal = (v,t) => {
+        v.stolenAt = t;
+        v.stop(v.at === t ? 0 : 0.005,t);
+        if (v.at === t) {
+          const entry = sounds.get(v.id);
+          if (entry.starts) entry.starts = entry.starts.filter(start => start !== t);
+        }
+      };
+      const victim = victimAt(at);
+      if (victim === candidate) return null;
+      seed = (Math.imul(seed,1664525)+1013904223) >>> 0;
+      const skip = n > 1 && sound.last !== undefined;
+      let pick = Math.floor(seed / 4294967296 * (n - Number(skip)));
+      if (skip && pick >= sound.last) pick++;
+      if (variation !== undefined) pick = variation - 1;
+      const voice = start(sound.buffers[pick], {to:group(sound.bus || "sfx"),...options});
+      Object.assign(voice,candidate);
+      if (victim) steal(victim,at);
+      const future = new Set();
+      for (const v of active) if (v.at > at && v.at < voice.end) future.add(v.at);
+      for (const t of [...future].sort((a,b) => a-b)) {
+        const loser = victimAt(t);
+        if (loser === candidate) { steal(voice,t); break; }
+        if (loser) steal(loser,t);
+      }
       sound.last = pick;
-      return start(sound.buffers[pick], options);
+      sound.starts?.push(at);
+      active.add(voice);
+      voice.source.onended = () => { active.delete(voice); };
+      if (voice.duck) duck();
+      return voice;
     },
     /** Starts a piece and fades out the one before. Loops if it was made to loop. */
-    music(id, { fade = 0.5, ...options } = {}) {
-      const piece = find(pieces, id);
-      current?.stop(fade || 0.02);
-      current = start(piece.buffers[0], { loop: piece.loop, fade, ...options });
-      return current;
+    music(id, { fade = 0.5, when = context.currentTime, sync, section, loopFrom, loopTo, levels = {}, ...options } = {}) {
+      const ids = Array.isArray(id) ? id : [id];
+      const tracks = ids.map(k => find(pieces,k));
+      if (!tracks.length || tracks.some(t => t.buffers[0].length !== tracks[0].buffers[0].length ||
+          t.loop !== tracks[0].loop || t.beats !== tracks[0].beats ||
+          JSON.stringify(t.sections) !== JSON.stringify(tracks[0].sections))) throw new Error("Mismatched music layers");
+      const marker = name => {
+        if (!name) return 0;
+        const section = tracks[0].sections?.find(s => s.id === name);
+        if (!section) throw new Error(`Unknown section ${name}`);
+        return section.frame / manifest.sample_rate;
+      };
+      const offset = marker(section), loopStart = marker(loopFrom), loopEnd = marker(loopTo);
+      if (loopTo && (loopStart >= loopEnd || offset >= loopEnd)) throw new Error("Invalid loop range");
+      when = sync ? boundary(sync,when) : Math.max(context.currentTime,when);
+      for (const old of musicVoices) old.stop(fade,when);
+      current = tracks.map((piece,i) => {
+        const key = ids[i];
+        const v = start(piece.buffers[0], {loop:piece.loop,to:musicInput,...options,volume:levels[key] ?? options.volume ?? 1,fade,when,offset,loopStart,loopEnd});
+        musicVoices.add(v);
+        v.source.onended = () => musicVoices.delete(v);
+        return Object.assign(v,{id:key,piece,rate:options.rate ?? 1,offset});
+      });
+      return current[0];
+    },
+    layer(id, volume, {sync = "bar", fade = 0.1} = {}) {
+      const v = current.find(t => t.id === id);
+      if (!v) throw new Error(`Inactive music layer ${id}`);
+      const t = sync ? boundary(sync) : context.currentTime;
+      level(v.gain,t);
+      v.gain.linearRampToValueAtTime(volume,t+fade);
     },
     stopMusic(seconds = 0.5) {
-      current?.stop(seconds);
-      current = null;
+      for (const v of musicVoices) v.stop(seconds);
+      current = [];
     },
   };
 }

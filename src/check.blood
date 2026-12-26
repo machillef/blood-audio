@@ -4,7 +4,7 @@ namespace blood_audio
 pub struct Finding { pub level: str, pub code: str, pub clip: str, pub says: str, pub hint: str }
 pub fn Finding.json(f: Finding) -> std.json.Value { obj().put("level", text(f.level)).put("code", text(f.code)).put("clip", text(f.clip)).put("says", text(f.says)).put("hint", text(f.hint)).done() }
 
-pub const CODES: str = "silent, dead_channel, clipped, true_peak, click, seam, too_quiet, too_loud, dc_offset, cancels, late_start, dead_tail, cut_off, boomy, muddy, harsh"
+pub const CODES: str = "too_quiet, too_loud, dc_offset, cancels, late_start, dead_tail, cut_off, boomy, muddy, harsh, duplicate"
 
 pub struct Report { pub qa: audio.QaReport, pub jump: f32, pub near: f32, pub start_ms: f32, pub tail_ms: f32, pub findings: Vec<Finding> }
 
@@ -17,7 +17,7 @@ priv fn steepest(buf: audio.Buffer, from: u64, to: u64) -> f32 {
 }
 
 priv fn add_finding(mut all: Vec<Finding>, c: Clip, allow: Vec<str>, level: str, code: str, says: str, hint: str) {
-    if !allow.contains(code) { all.push(Finding { level: level.clone(), code: code.clone(), clip: c.label(), says: says.clone(), hint: hint.clone() }) }
+    if level == "error" || !allow.contains(code) { all.push(Finding { level: level.clone(), code: code.clone(), clip: c.label(), says: says.clone(), hint: hint.clone() }) }
 }
 priv fn level_at(b: audio.Buffer, i: u64) -> f32 { b.samples[i * 2].abs().max(b.samples[i * 2 + 1].abs()) }
 

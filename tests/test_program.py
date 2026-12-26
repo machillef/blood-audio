@@ -5,21 +5,26 @@
 BLOOD_AUDIO names another binary. The web player test needs node and says so when it skips.
 """
 import base64
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
 from pathlib import Path
+from queue import Queue
 import shutil
 import stat
 import struct
 import subprocess
 import tempfile
+from threading import Thread
 import unittest
 import wave
 import zlib
 
 ROOT = Path(__file__).resolve().parent.parent
 PROGRAM = os.environ.get("BLOOD_AUDIO", str(ROOT / "build" / "blood-audio"))
+CHROME = os.environ.get("BLOOD_AUDIO_CHROME") or shutil.which("google-chrome") or shutil.which("chromium")
 SHOWCASE = ROOT / "examples" / "lantern-hollow"
 RENDERS = ROOT / "docs" / "renders"
 os.environ["BLOOD_AUDIO_NO_LOG"] = "1"  # keeps test calls out of the usage log of whoever runs them
@@ -99,6 +104,169 @@ class Program(unittest.TestCase):
         cli("open", self.file, "--new", "--name", "g")
         return cli("edit", self.file, "--changes", "-", input=json.dumps(changes))
 
+    def test_strict_qa_and_migration(self):
+        self.file.write_text('{"sounds":[{"id":"s","layers":[]}]}')
+        before = self.file.read_bytes()
+        cli("migrate", self.file, "--dry")
+        self.assertEqual(before, self.file.read_bytes())
+        cli("migrate", self.file)
+        self.assertEqual(json.loads(self.file.read_text())["version"], 1)
+        for name in ("validate", "qa", "audit", "render", "export"):
+            args = ["--out", self.dir / "no"] if name in ("render", "export") else []
+            self.assertEqual(cli(name, self.file, "--strict", *args, ok=False)["error"]["code"], "qa_failed")
+        self.assertFalse((self.dir / "no").exists())
+        for field in ('"version":2', '"sounds":[{"id":"s","layers":[],"allow":["silent"]}]',
+                      '"music":[{"id":"m","bars":1,"tracks":[{"voice":"glass","steps":"1","from":2}]}]'):
+            self.file.write_text("{" + field + "}")
+            self.assertIn("error", cli("open", self.file, ok=False))
+
+    def test_recipes_schemas_and_mcp_reports(self):
+        cli("open", self.file, "--new")
+        names = cli("preset")["presets"]
+        self.assertGreaterEqual(len(set(names)), 30)
+        recipe = cli("preset", self.file, "--type", "step.stone", "--size", "small", "--power", 0.75, "--dry")
+        self.assertEqual(cli("inspect", self.file)["sounds"], [])
+        cli("edit", self.file, "--changes", json.dumps(recipe["recipe"]))
+        args = {"file": str(self.file)}
+        calls = [("audit", args), ("budget", args), ("similarity", args), ("fix", args),
+                 ("compare", {**args, "id": "step_stone", "second": "step_stone"}),
+                 ("mix", {**args, "scenario": [{"at": 0, "id": "step_stone"}]}),
+                 ("migrate", {**args, "dry": True}), ("preset", {}), ("schema", {"changes": True})]
+        for (cmd, params), result in zip(calls, mcp(calls)):
+            self.assertNotIn("isError", result)
+            words = [cmd]
+            if "file" in params:
+                words.append(self.file)
+            for name, val in params.items():
+                if name != "file":
+                    words.extend(["--" + name, val if isinstance(val, str) else json.dumps(val)])
+            self.assertEqual(cli(*words), result["structuredContent"])
+            self.assertEqual(json.loads(result["content"][0]["text"]), result["structuredContent"])
+        schema = cli("schema")
+        self.assertIn("fx", schema["$defs"])
+        self.assertEqual(len(schema["$defs"]["layer"]["oneOf"]), 21)
+
+    def test_nested_patch_deletions(self):
+        self.start([{"do":"sound","id":"s","vary":{"pitch":1,"time":3},
+                     "layers":[{"voice":"tone","fx":{"highpass":100,"attack":5}}]}])
+        edits = [{"do":"sound","id":"s","vary":{"pitch":None}},
+                 {"do":"layer","of":"s","id":"tone","fx":{"highpass":None}}]
+        cli("edit", self.file, "--changes", json.dumps(edits))
+        sound = json.loads(self.file.read_text())["sounds"][0]
+        self.assertEqual(sound["vary"], {"time":3})
+        self.assertEqual(sound["layers"][0]["fx"], {"attack":5})
+        schema = cli("schema", "--changes")
+        for edit, key, field in zip(edits, ("vary","fx"), ("pitch","highpass")):
+            variant = next(v["properties"] for v in schema["items"]["oneOf"] if v["properties"]["do"]["const"] == edit["do"])
+            ref = variant[key]["anyOf"][0]["$ref"].split("/")[-1]
+            self.assertIn({"type":"null"}, schema["$defs"][ref]["properties"][field]["anyOf"])
+            self.assertEqual(schema["$defs"][key]["properties"][field]["type"], "number")
+
+    def test_sample_trim_inside_a_longer_sound(self):
+        # At 125 ms this wave is at a peak. The second layer keeps the mix open past the cut.
+        tone(self.dir / "source.wav", turns=442)
+        self.start([{"do":"sound","id":"s","layers":[{"voice":"sample","file":"source.wav","ms":125},
+                                                      {"voice":"tone","at":200,"ms":100}]}])
+        clip = cli("render", self.file, "--out", self.dir / "out")["files"][0]
+        for ch in samples(clip["file"]):
+            self.assertGreater(max(map(abs, ch[5400:5760])), 0.01)
+            self.assertLess(abs(ch[5999] - ch[6000]), 0.001)
+
+    def test_sample_effects_and_cache_invalidation(self):
+        wav = tone(self.dir / "voice.wav", rate=44100, frames=11025, turns=110, channels=1)
+        effects = {"highpass":80,"lowpass":9000,"lfo":5,"vibrato":0.2,"wobble":1,"attack":10,
+                   "decay":80,"sustain":0.5,"release":60,"distortion":0.1,"eq_db":2,"delay":90,"space":"room"}
+        self.start([{"do":"sound","id":"v","channels":1,"layers":[{"voice":"sample","file":"voice.wav","fx":effects}]}])
+        cache = self.dir / "cache"
+        args = ["render", self.file, "--out", self.dir / "out", "--bits", 24]
+        original = cli(*args)
+        self.assertGreater(original["files"][0]["seconds"], 0.25)
+        self.assertEqual(cli("budget", self.file, "--bits", 24)["wav_bytes"], original["files"][0]["bytes"])
+        for _ in range(2):
+            self.assertEqual(original, cli(*args, "--cache", cache))
+        next(cache.glob("*.wav")).write_bytes(b"interrupted")
+        self.assertEqual(original, cli(*args, "--cache", cache))
+        tone(wav, turns=210)
+        self.assertNotEqual(original["files"][0]["hash"], cli(*args, "--cache", cache)["files"][0]["hash"])
+        wav.unlink()
+        self.assertEqual(cli(*args, "--cache", cache, ok=False)["error"]["code"], "no_file")
+
+    def test_duplicates_repairs_and_voice_policy(self):
+        self.start([{"do":"sound","id":"ping","variations":2,"cooldown":50,"priority":90,"layers":[{"voice":"tone","at":85}]},
+                    {"do":"sound","id":"tap","priority":10,"layers":[{"voice":"tap"}]}])
+        self.assertTrue(cli("similarity",self.file,"--id","ping")["pairs"][0]["identical"])
+        before = self.file.read_bytes()
+        proposed = cli("fix", self.file)
+        self.assertTrue(proposed["dry"])
+        self.assertEqual(self.file.read_bytes(), before)
+        cli("fix", self.file, "--dry", "false")
+        self.assertFalse(cli("validate",self.file,"--id","ping")["findings"])
+        events = [{"id":"ping","at":0},{"id":"ping","at":5},{"id":"tap","at":15}]
+        data = cli("mix", self.file, "--scenario", json.dumps(events), "--limit", 1)
+        self.assertEqual([x["reason"] for x in data["dropped"]],["cooldown","priority"])
+        overload = [{"id":"tap","at":0,"gain":6}] * 8
+        data = cli("mix", self.file, "--scenario", json.dumps(overload), "--out", self.dir / "mix.wav")
+        self.assertGreater(data["pre"]["true_peak"],0)
+        self.assertLess(data["post"]["true_peak"],0)
+        self.assertIsNotNone(data["first_over_ms"])
+        self.assertEqual(data["risks"][0]["risk"],"repeat")
+
+    @unittest.skipUnless(CHROME, "needs Chrome or Chromium")
+    def test_web_audio_in_chrome(self):
+        replies = Queue()
+
+        class Handler(SimpleHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(204)
+                self.end_headers()
+                replies.put(json.loads(body))
+
+        for codec in (["wav", "opus"] if shutil.which("ffmpeg") else ["wav"]):
+            with self.subTest(codec=codec):
+                bank = self.dir / codec
+                cli("export", ROOT / "examples" / "transit.json", "--out", bank, "--codec", codec,
+                    "--strict", "--cache", self.dir / "cache")
+                shutil.copyfile(ROOT / "tests" / "web_audio.html", bank / "index.html")
+                with ThreadingHTTPServer(("127.0.0.1", 0), partial(Handler, directory=bank)) as server:
+                    worker = Thread(target=server.serve_forever, daemon=True)
+                    worker.start()
+                    try:
+                        with subprocess.Popen([CHROME, "--headless", "--no-first-run", "--disable-background-networking",
+                                               f"--user-data-dir={self.dir / ('profile-' + codec)}",
+                                               f"http://127.0.0.1:{server.server_port}/"], stderr=subprocess.DEVNULL) as chrome:
+                            try:
+                                result = replies.get(timeout=30)
+                            finally:
+                                chrome.terminate()
+                    finally:
+                        server.shutdown()
+                        worker.join()
+                self.assertNotIn("error", result)
+                self.assertTrue(result["unloaded"] and result["skipped"] and result["blocked"])
+                self.assertEqual(result["nextBar"], 2)
+                self.assertAlmostEqual(result["beat"], 2 + 60 / 144)
+                self.assertTrue(0.1 < result["peak"] <= 0.85)
+                self.assertGreater(min(result["before"], result["after"]), 0.01)
+                self.assertEqual(result["frames"], result["expected"])
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg with libopus")
+    def test_opus_and_tempo_sections(self):
+        p = ROOT / "examples" / "transit.json"
+        a,b = [cli("export", p, "--out", self.dir / d, "--cache", self.dir/"cache", "--codec", "opus", "--strict") for d in "ab"]
+        self.assertEqual(a["manifest"], b["manifest"])
+        self.assertEqual(a["warnings"], 0)
+        music = a["manifest"]["music"]["night"]
+        self.assertEqual([s["frame"] for s in music["sections"]],[0,96000,256000])
+        self.assertEqual(music["files"][0]["frames"],352000)
+        self.assertEqual(len(a["decoded_checks"]),7)
+        self.assertTrue(all(x["seam"]["jump"] < 0.02 or x["seam"]["jump"] <= 2*x["seam"]["steepest_near"]
+                            for x in a["decoded_checks"] if "seam" in x))
+        self.assertLess(a["bytes"],500000)
+
     def test_both_doors_give_the_same_answers_and_files(self):
         calls = [
             ("open", {"file": "g.json", "new": True, "name": "g"}), ("edit", {"file": "g.json", "changes": CHANGES}), ("edit", {"file": "g.json", "dry": True, "changes": [{"do": "layer", "of": "hit", "id": "tap", "hz": 300}]}),
@@ -133,7 +301,7 @@ class Program(unittest.TestCase):
     def test_both_doors_list_the_same_commands(self):
         r = subprocess.run([PROGRAM, "mcp"], input='{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n', capture_output=True, text=True)
         listed = json.loads(r.stdout)["result"]["tools"]
-        self.assertEqual([t["name"] for t in listed], "guide open edit inspect validate qa render visualize play export usage".split())
+        self.assertEqual([t["name"] for t in listed], "guide open edit inspect validate qa render visualize play export usage schema migrate preset compare similarity audit budget fix mix".split())
         top = subprocess.run([PROGRAM, "--help"], capture_output=True, text=True).stdout
         for t in listed:
             self.assertIn(f"\n  {t['name']} ", top)
@@ -330,7 +498,8 @@ console.log(JSON.stringify({ log, repeats, refused, missing }));
         self.assertEqual(r.returncode, 0, r.stderr)
         got = json.loads(r.stdout)
         size = lambda name: (web / name).stat().st_size
-        self.assertEqual(got["log"], [["start", size("hit.2.wav"), False], ["start", size("loop.wav"), True], ["stop"], ["start", size("loop.wav"), True], ["stop"]])
+        # The replacement starts at the same audio time; only a successful start displaces a voice.
+        self.assertEqual(got["log"], [["start", size("hit.2.wav"), False], ["stop"], ["start", size("loop.wav"), True], ["stop"], ["start", size("loop.wav"), True], ["stop"]])
         self.assertEqual(got["repeats"], 0)
         self.assertIn('no "nope"', got["refused"])
         self.assertIn("404", got["missing"])

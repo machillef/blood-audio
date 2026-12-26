@@ -19,8 +19,10 @@ pub fn load(path: str, book: Book) -> Project needs { std.sys.Fs } fails { Fault
     }
     let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { at, .. } => fail Fault { code: "bad_project", says: "$path is not valid JSON near byte $at" } }
     let .Object { keys, .. } = v else { fail Fault { code: "bad_project", says: "$path is not a project: it must hold an object" } }
+    if !at(v, "version").is_null() && at(v, "version").as_u64() != .Some(1) { fail Fault { code: "bad_project", says: "$path: unsupported project version. Expected 1 or an unversioned project." } }
+    let known: Vec<str> = ["version", "name", "sounds", "music"]
     for i in 0..keys.len() {
-        if keys.get(i) != "name" && keys.get(i) != "sounds" && keys.get(i) != "music" { fail Fault { code: "bad_project", says: "$path: a project has no \"${keys.get(i)}\"", hint: "It has name, sounds and music." } }
+        if !known.contains(keys.get(i)) { fail Fault { code: "bad_project", says: "$path: a project has no \"${keys.get(i)}\"", hint: "It has version, name, sounds and music." } }
     }
     for k in ["sounds", "music"] { if !at(v, k).is_null() && !at(v, k).is_array() { fail Fault { code: "bad_project", says: "$path: \"$k\" must be a list" } } }
     if !at(v, "name").is_null() && !at(v, "name").is_str() { fail Fault { code: "bad_project", says: "$path: \"name\" must be text, not ${at(v, "name").encode()}" } }
@@ -29,7 +31,7 @@ pub fn load(path: str, book: Book) -> Project needs { std.sys.Fs } fails { Fault
     p
 }
 pub fn Project.json(p: Project) -> std.json.Value {
-    obj().put("name", text(p.name)).put("sounds", list([s.clone() for s in p.sounds])).put("music", list([m.clone() for m in p.music])).done()
+    obj().put("version", count(1)).put("name", text(p.name)).put("sounds", list([s.clone() for s in p.sounds])).put("music", list([m.clone() for m in p.music])).done()
 }
 pub fn Project.ids(p: Project) -> Vec<str> {
     let out = [word(s, "id") for s in p.sounds]
@@ -68,7 +70,28 @@ priv fn sound_item(v: std.json.Value, music: bool, book: Book) fails { Fault } {
     if !good_id(id) { fail bad_value("$kind id ${at(v, "id").encode()} cannot be a file name", "Use up to 64 letters, digits, - and _.") }
     sound_fields(v, book.fields(kind, ""), id)?
     if !music && !at(v, "vary").is_null() { sound_fields(at(v, "vary"), book.fields("vary", ""), "$id: vary")? }
-    for a in items(at(v, "allow")) { if !CODES.split(", ").contains(a.as_str() ?? "") { fail bad_value("$id: allow ${a.encode()} is no finding", "Findings: $CODES") } }
+    for a in items(at(v, "allow")) { if !CODES.split(", ").contains(a.as_str() ?? "") { fail bad_value("$id: allow ${a.encode()} is no finding that can be waived", "Warnings: $CODES") } }
+    let bars = whole(v, "bars", 4)
+    if music {
+        let n: u64 = 0
+        let labels: Vec<str> = []
+        for s in items(at(v, "sections")) {
+            sound_fields(s, book.fields("section", ""), "$id section")?
+            let label = word(s, "id")
+            if !good_id(label) || labels.contains(label) { fail bad_value("$id: invalid or repeated section $label", "Use distinct names.") }
+            labels.push(label)
+            n += whole(s, "bars", 0)
+        }
+        if !at(v, "sections").is_null() && n != bars { fail bad_value("$id: sections span $n bars, expected $bars", "Match bars to the sum of the sections.") }
+        for d in items(at(v, "progression")) {
+            if (d.as_u64() ?? 0) < 1 || (d.as_u64() ?? 0) > 15 { fail bad_value("$id: bad progression degree", "Use integers 1 through 15.") }
+        }
+        if at(v, "patterns") is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if !good_id(keys.get(i)) || bare(values.get(i).as_str() ?? "") == "" { fail bad_value("$id: invalid pattern", "Use named nonempty step strings.") }
+            }
+        }
+    } else if !at(v, "bus").is_null() && (!good_id(word(v, "bus")) || word(v, "bus") == "master" || word(v, "bus") == "music") { fail bad_value("$id: invalid sound bus", "Use a short ID other than master or music.") }
     let inner = if music { "track" } else { "layer" }
     let all = items(at(v, if music { "tracks" } else { "layers" }))
     if all.len() > 64 { fail bad_value("$id has ${all.len()} ${inner}s", "64 is the most.") }
@@ -88,14 +111,37 @@ priv fn sound_item(v: std.json.Value, music: bool, book: Book) fails { Fault } {
             let arp = items(at(one, "arp"))
             if arp.len() < 1 || arp.len() > 2 || (for a in arp { if !((a.as_f64() ?? 99.0).abs() <= 48.0) { break true } } else { false }) { fail bad_value("$place: \"arp\" must be one or two numbers from -48 to 48, not ${at(one, "arp").encode()}", "[4, 7] is a major chord.") }
         }
-        if music { sound_steps(one, place, at(v, "beats").as_u64() ?? 4)? }
+        if music {
+            let first = whole(one, "from", 1)
+            let last = whole(one, "to", 0)
+            if first > bars || last > bars || (last != 0 && first > last) { fail bad_value("$place: invalid bar range", "Use from <= to within 1..$bars. 0 for to means the end.") }
+            if at(one, "steps").is_null() == at(one, "sequence").is_null() { fail bad_value("$place: choose steps or sequence", "Supply exactly one.") }
+            for key in items(at(one, "sequence")) {
+                if !at(at(v, "patterns"), key.as_str() ?? "").is_str() { fail bad_value("$place: unknown pattern ${key.encode()}", "Define it in patterns.") }
+            }
+            sound_steps(one, place, track_steps(v, one), whole(v, "beats", 4) * whole(v, "division", 4))?
+        } else {
+            if !at(one, "fx").is_null() { sound_fields(at(one, "fx"), book.fields("fx", ""), "$place fx")? }
+            if voice == "sample" {
+                let path = word(one, "file")
+                if !is_wav(path) || path.starts_with("/") || path.split("/").contains("..") || path.contains("\\") { fail bad_value("$place: invalid sample file", "Use a WAV path relative to the project.") }
+            }
+        }
     }
 }
 /// The steps without spaces and bar lines.
 pub fn bare(steps: str) -> str { steps.replace(" ", "").replace("|", "") }
-priv fn sound_steps(t: std.json.Value, place: str, beats: u64) fails { Fault } {
-    let steps = bare(word(t, "steps"))
-    let bar = beats * 4
+fn track_steps(m: std.json.Value, t: std.json.Value) -> str {
+    if at(t, "sequence").is_null() { return bare(word(t, "steps")) }
+    let bank = at(m, "patterns")
+    let steps = "".clone()
+    for key in items(at(t, "sequence")) {
+        steps.push(bare(word(bank, key.as_str() ?? "")))
+        if steps.len() > 7168 { break }
+    }
+    steps
+}
+priv fn sound_steps(t: std.json.Value, place: str, steps: str, bar: u64) fails { Fault } {
     if steps.len() == 0 || (steps.len() % bar != 0 && bar % steps.len() != 0) || steps.len() > bar * 128 { fail bad_value("$place: \"steps\" has ${steps.len()} steps, which is not a whole number of bars", "A bar has $bar steps. A shorter pattern must fit into a bar evenly.") }
     let drum = word(t, "voice") == "drum"
     for i in 0..steps.len() {

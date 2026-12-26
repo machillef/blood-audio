@@ -1,0 +1,62 @@
+<!doctype html>
+<title>Offline WebAudio checks</title>
+<script type="module">
+async function render() {
+  const { loadBank } = await import("./blood-audio.js");
+  const overlap = new OfflineAudioContext(2,48000,48000);
+  const alerts = await loadBank(".",{context:overlap,preload:["movement","ui"],limit:1,protect:false});
+  const later = alerts.play("gate",{when:0.6,pan:1});
+  const earlier = alerts.play("gate",{when:0.25,pan:1});
+  const alert = alerts.play("alert",{loop:true,pan:-1});
+  if (alert.end !== Infinity || later.end !== later.at || earlier.end !== earlier.at) throw new Error("Future bookings overrode alert priority");
+  const output = await overlap.startRendering();
+  if (output.getChannelData(1).some(x => Math.abs(x)>0.00001) ||
+      !output.getChannelData(0).slice(30000).some(x => Math.abs(x)>0.001)) throw new Error("Alert interrupted by a lower priority sound");
+  const timeline = new OfflineAudioContext(2,48000*2,48000);
+  const scheduled = await loadBank(".",{context:timeline,preload:["music","ui","movement"],limit:1,protect:false});
+  scheduled.music(["night","motion"],{fade:0});
+  scheduled.music("night",{when:1.2,fade:0.1});
+  const first = scheduled.play("alert",{loop:true,volume:0});
+  scheduled.play("alert",{when:1.2,volume:0});
+  if (scheduled.play("gate",{when:0.4}) !== null) throw new Error("Early voice stolen before its replacement starts");
+  const middle = scheduled.play("alert",{when:0.6,loop:true,volume:0});
+  if (!middle || first.end > 0.61 || middle.end > 1.21) throw new Error("Overlapping voice slots");
+  const paused = timeline.suspend(0.25);
+  const rendered = timeline.startRendering();
+  await paused;
+  scheduled.stopMusic(0.05);
+  await timeline.resume();
+  const channel = (await rendered).getChannelData(0);
+  if (!channel.slice(0,10000).some(x => Math.abs(x)>0.001) || channel.slice(16000).some(x => Math.abs(x)>0.00001)) {
+    throw new Error("stopMusic must stop playing layers and cancel pending transitions");
+  }
+  const context = new OfflineAudioContext(2,48000*4,48000);
+  const bank = await loadBank(".",{context,preload:["music","ui"],limit:2});
+  let unloaded = false;
+  try { bank.play("gate"); } catch { unloaded = true; }
+  await bank.load("movement");
+  const voice = bank.play("gate",{variation:1,position:[1,0,-1]});
+  const skipped = bank.play("gate",{when:0.01}) === null;
+  const music = bank.music(["night","motion"],{fade:0.05,levels:{motion:0},loopFrom:"travel",loopTo:"arrival"});
+  if (music.source.loopStart !== 2 || Math.abs(music.source.loopEnd - 256000/48000) > 1e-6) throw new Error("Region markers");
+  const nextBar = bank.boundary("bar",0.5);
+  const beat = bank.boundary("beat",2.1);
+  bank.layer("motion",0.5,{fade:0.15});
+  bank.music("night",{when:2,fade:0.25,section:"arrival",loop:false});
+  bank.play("alert",{when:2.6,volume:6});
+  bank.play("alert",{when:2.6,volume:6});
+  const blocked = bank.play("gate",{when:2.61}) === null;
+  const audio = await context.startRendering();
+  const samples = audio.getChannelData(0);
+  let peak = 0, before = 0, after = 0;
+  for (const [i,x] of samples.entries()) {
+    peak = Math.max(peak,Math.abs(x));
+    if (i >= 48000 && i < 93000) before += x*x;
+    if (i >= 110400 && i < 124800) after += x*x;
+  }
+  return {unloaded,skipped,blocked,peak,before,after,nextBar,beat,frames:voice.source.buffer.length,
+    expected:bank.manifest.sounds.gate.files[0].frames};
+}
+const result = await render().catch(e => ({error:String(e)}));
+await fetch("./result",{method:"POST",body:JSON.stringify(result)});
+</script>

@@ -1,0 +1,79 @@
+namespace blood_audio
+
+/// The envelope follows the layer's gate, delays and room reflections can ring past it.
+fn process_layer(mut buf: audio.Buffer, f: std.json.Value, at_ms: f64, gate_ms: f64) {
+    let first = audio.ns_to_frame(ms(at_ms), audio.SR)
+    if first >= buf.frames() { return }
+    let (a, d, s, r) = (num(f, "attack"), num(f, "decay"), num(f, "sustain"), num(f, "release"))
+    let (rate, depth, bend) = (num(f, "lfo"), num(f, "tremolo"), num(f, "vibrato"))
+    let (to, gain) = (num(f, "pitch_to"), num(f, "gain_to"))
+    let modulate = to != 0.0 || bend != 0.0
+    let source: Vec<f32> = if modulate { buf.samples.clone() } else { [] }
+    let pos = first.to_f64()
+    let lo = at(f, "lowpass").as_f64() ?? 18000.0
+    let end = at(f, "cutoff_to").as_f64() ?? lo
+    let wobble = num(f, "wobble")
+    let use_low = !at(f, "lowpass").is_null() || end != lo || wobble != 0.0
+    let hi = part(f, "highpass")
+    let eq = audio.db_to_lin(part(f, "eq_db")) - 1.0
+    let lp = [audio.CytomicSvf.new(lo.to_f32(), 0.707), audio.CytomicSvf.new(lo.to_f32(), 0.707)]
+    let hp = [audio.CytomicSvf.new(hi.max(20.0), 0.707), audio.CytomicSvf.new(hi.max(20.0), 0.707)]
+    let band = [audio.CytomicSvf.new(part(f, "eq_hz"), 1.0), audio.CytomicSvf.new(part(f, "eq_hz"), 1.0)]
+    let grit = audio.GritFx.new(24.0, 1.0, part(f, "drive"), part(f, "chorus"))
+    let colour = num(f, "drive") + num(f, "chorus") > 0.0
+    let drive = part(f, "distortion")
+    for i in first..buf.frames() {
+        let t = (i - first).to_f64() / 48.0
+        let u = (t / gate_ms.max(0.001)).min(1.0)
+        let lfo = if rate > 0.0 { std.f64.sin(t * rate * std.f64.TAU / 1000.0) } else { 0.0 }
+        if modulate {
+            let step = std.f64.pow(2.0, (to * u + bend * lfo) / 12.0)
+            let (l, right) = audio.sinc_stereo_bandlimited(source, buf.frames(), pos, step)
+            buf.samples[2 * i] = l
+            buf.samples[2 * i + 1] = right
+            pos += step
+        }
+        let env = if t < a { t / a } else if t < a + d { 1.0 + (s - 1.0) * (t - a) / d } else { s }
+        if r > 0.0 { env *= ((gate_ms - t) / r).max(0.0).min(1.0) }
+        let level = (env * (1.0 - depth * (1.0 - lfo) * 0.5) * gain_of(gain * u)).to_f32()
+        for c in 0u64..2 {
+            let j = 2 * i + c
+            let x = buf.samples[j] * level
+            if hi > 0.0 { x = hp[c].step(.HighPass, x) }
+            if eq != 0.0 { x += eq * band[c].step(.BandPass, x) }
+            if use_low {
+                if (i - first) % 16 == 0 { lp[c].set_params(((lo + (end - lo) * u) * std.f64.pow(2.0, wobble * lfo)).to_f32(), 0.707) }
+                x = lp[c].step(.LowPass, x)
+            }
+            if drive > 0.0 { x = audio.clamp_f32(x * (1.0 + 24.0 * drive), -1.0, 1.0) }
+            buf.samples[j] = x
+        }
+        if colour {
+            let (l, right) = grit.step(buf.samples[2 * i], buf.samples[2 * i + 1])
+            buf.samples[2 * i] = l
+            buf.samples[2 * i + 1] = right
+        }
+    }
+    let wet = part(f, "wet")
+    if !at(f, "delay").is_null() {
+        let echo = audio.PingPongDelay.new(part(f, "delay"), part(f, "feedback"))
+        for i in first..buf.frames() {
+            let (l, right) = echo.step(buf.samples[2 * i], buf.samples[2 * i + 1])
+            buf.samples[2 * i] += wet * l
+            buf.samples[2 * i + 1] += wet * right
+        }
+    }
+    if word(f, "space") == "" { return }
+    let (decay, pre, damping) = match word(f, "space") {
+        k if k == "cave" => (4.0f32, 68.0f32, 0.8f32)
+        k if k == "hall" => (2.3f32, 30.0f32, 0.45f32)
+        k if k == "outside" => (0.3f32, 90.0f32, 0.7f32)
+        _ => (0.6f32, 10.0f32, 0.5f32)
+    }
+    let reverb = audio.HouseholderFdnReverb.new(decay, pre, damping)
+    for i in first..buf.frames() {
+        let (l, right) = reverb.step(buf.samples[2 * i], buf.samples[2 * i + 1], false)
+        buf.samples[2 * i] += wet * l
+        buf.samples[2 * i + 1] += wet * right
+    }
+}

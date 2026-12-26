@@ -1,0 +1,113 @@
+namespace blood_audio
+
+/// Screening metric, not a psychoacoustic test. Silence has no meaningful band levels.
+fn likeness(a: Clip, x: Report, b: Clip, y: Report) -> f32 {
+    if a.buf.sample_rate == b.buf.sample_rate && a.buf.samples == b.buf.samples { return 1.0 }
+    let da = a.buf.frames().to_f32() / a.buf.sample_rate.to_f32()
+    let db = b.buf.frames().to_f32() / b.buf.sample_rate.to_f32()
+    let gap = 0.0f32
+    for (l, r) in [(x.qa.sub_db, y.qa.sub_db), (x.qa.low_db, y.qa.low_db), (x.qa.mid_db, y.qa.mid_db), (x.qa.high_db, y.qa.high_db), (x.qa.integrated_lufs, y.qa.integrated_lufs)] {
+        gap += (l.max(-90.0) - r.max(-90.0)).abs()
+    }
+    (da.min(db) / da.max(db).max(0.00001) * (1.0 - gap / 120.0)).max(0.0)
+}
+fn compare(args: std.json.Value, book: Book) -> Reply needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let pair: Vec<Heard> = []
+    for second in [false, true] {
+        let file = if second && word(args, "other") != "" { word(args, "other") } else { word(args, "file") }
+        let id = word(args, if second { "second" } else { "id" })
+        let key = if second { "take" } else { "variation" }
+        let o = obj().put("file", text(file)).put("cache", at(args, "cache"))
+        if !is_wav(file) || !at(args, key).is_null() { o = (move o).put("variation", count(wants(args, key, 32)? ?? 1)) }
+        if id != "" { o = (move o).put("id", text(id)) }
+        let h = hear((move o).done(), book)?
+        if h.clips.len() != 1 { fail bad("compare needs one clip per side. Supply id and second.") }
+        pair.push(move h)
+    }
+    let x = pair[0].reports[0].json(pair[0].clips[0])
+    let y = pair[1].reports[0].json(pair[1].clips[0])
+    let delta = obj()
+    for k in ["lufs", "true_peak", "seconds", "start_ms", "sub", "low", "mid", "high"] {
+        let a = at(x, k).as_f64() ?? at(at(x, "bands"), k).as_f64() ?? -1.0e99
+        let b = at(y, k).as_f64() ?? at(at(y, "bands"), k).as_f64() ?? -1.0e99
+        delta = (move delta).put(k, if a < -1.0e90 || b < -1.0e90 { .Null } else { about((b - a).to_f32()) })
+    }
+    let score = likeness(pair[0].clips[0], pair[0].reports[0], pair[1].clips[0], pair[1].reports[0])
+    Reply { data: obj().put("first", x).put("second", y).put("delta", (move delta).done()).put("similarity", about(score)).done() }
+}
+fn review(name: str, args: std.json.Value, book: Book) -> Reply needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let path = word(args, "file")
+    if is_wav(path) { fail bad("$name expects a project") }
+    let bits = bits_of(args)?
+    let threshold = at(args, "threshold").as_f64() ?? 0.95
+    if threshold < 0.0 || threshold > 1.0 { fail bad("threshold must be between 0 and 1") }
+    let h = hear(args, book)?
+    enforce(args, h)?
+    let findings = h.findings()
+    let o = tally(obj().put("clips", count(h.clips.len())).put("findings", list([f.json() for f in findings])), findings)
+    if name == "audit" || name == "budget" {
+        let (wav, pcm) = (0u64, 0u64)
+        let costs: Vec<std.json.Value> = []
+        for c in h.clips {
+            let samples = c.buf.frames() * (if c.mono { 1u64 } else { 2u64 })
+            let bytes = samples * (bits / 8)
+            let size = 44 + bytes + (bytes & 1)
+            wav += size
+            pcm += samples * 4
+            costs.push(obj().put("clip", text(c.label())).put("wav_bytes", count(size)).put("pcm_bytes", count(samples * 4)).done())
+        }
+        o = (move o).put("wav_bytes", count(wav)).put("pcm_bytes", count(pcm)).put("costs", list(costs))
+    }
+    if name == "audit" || name == "similarity" {
+        let pairs: Vec<std.json.Value> = []
+        let matches = 0u64
+        for i in 0..h.clips.len() {
+            for j in 0..i {
+                let score = likeness(h.clips[j], h.reports[j], h.clips[i], h.reports[i])
+                if score < threshold.to_f32() { continue }
+                matches += 1
+                if pairs.len() < 200 {
+                    pairs.push(obj().put("a", text(h.clips[j].label())).put("b", text(h.clips[i].label())).put("score", about(score)).put("identical", flag(h.clips[j].buf.samples == h.clips[i].buf.samples)).done())
+                }
+            }
+        }
+        o = (move o).put("matches", count(matches)).put("pairs", list(pairs))
+    }
+    if name != "fix" { return Reply { data: (move o).done() } }
+    let dry = at(args, "dry").as_bool() ?? true
+    let p = load(path, book)?
+    let changes: Vec<std.json.Value> = []
+    let handled: Vec<str> = []
+    for i in 0..h.clips.len() {
+        let c = h.clips[i]
+        let (v, music) = p.item(c.id)?
+        for f in h.reports[i].findings {
+            let key = "${c.id}/${f.code}"
+            if handled.contains(key) { continue }
+            handled.push(key)
+            let kind = if music { "music" } else { "sound" }
+            let base = obj().put("do", text(kind)).put("id", text(c.id)).done()
+            if f.code == "duplicate" { changes.push(merged(base, obj().put("vary", obj().put("pitch", count(1)).done()).done())) }
+            if f.code == "dead_tail" && !music { changes.push(merged(base, obj().put("seconds", count(0)).done())) }
+            if f.code == "true_peak" { changes.push(merged(base, obj().put("peak", about((c.aim.peak - 1.0).max(-20.0))).done())) }
+            if f.code == "late_start" && !music {
+                let layers = items(at(v, "layers"))
+                let start = 60000.0f64
+                for l in layers { start = start.min(num(l, "at")) }
+                if start <= 0.0 { continue }
+                for l in layers {
+                    changes.push(obj().put("do", text("layer")).put("of", text(c.id)).put("id", at(l, "id")).put("at", about((num(l, "at") - start).to_f32())).done())
+                }
+            }
+        }
+    }
+    if changes.len() > 0 {
+        let preview = edit(path, changes, true, book)?
+        if !dry {
+            if num(preview.data, "errors") > 0.0 || items(at(preview.data, "new_findings")).len() > 0 { fail bad("fix would leave errors or introduce findings. Inspect with dry first.") }
+            let _ = edit(path, changes, false, book)?
+        }
+        o = (move o).put("preview", preview.data)
+    }
+    Reply { data: (move o).put("changes", list(changes)).put("dry", flag(dry)).done() }
+}

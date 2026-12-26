@@ -1,0 +1,11 @@
+[
+  {"at":0,"id":"night","ms":9200},
+  {"at":150,"id":"gate","pan":-0.65,"distance":2},
+  {"at":185,"id":"gate"},
+  {"at":550,"id":"gate","pan":0.3},
+  {"at":1000,"id":"alert"},
+  {"at":1650,"id":"depart"},
+  {"at":2000,"id":"motion","ms":6500},
+  {"at":6000,"id":"gate","pan":0.65},
+  {"at":6050,"id":"alert"}
+]

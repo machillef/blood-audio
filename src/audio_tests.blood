@@ -19,7 +19,7 @@ test "every voice makes a clean sound with nothing but its defaults" {
     let book = Book.new()
     let n: u64 = 0
     for p in book.parts {
-        if p.place == "" { continue }
+        if p.place == "" || p.name == "sample" { continue }
         n += 1
         let c = play_sound(js("{\"id\":\"v\",\"lufs\":-26,\"layers\":[{\"voice\":\"${p.name}\"}]}"), 1, book)
         let r = examine(c, [])
@@ -28,7 +28,7 @@ test "every voice makes a clean sound with nothing but its defaults" {
         // Both ends are at rest.
         assert c.buf.samples[0] == 0.0 && c.buf.samples[c.buf.samples.len() - 1] == 0.0
     }
-    assert n == 19
+    assert n == 20
 }
 
 const STEP: str = "{\"id\":\"s\",\"variations\":3,\"vary\":{\"pitch\":2,\"gain\":3,\"time\":10},\"lufs\":-24,\"layers\":[{\"voice\":\"tap\"},{\"voice\":\"scrape\",\"gain\":-6}]}"
@@ -58,7 +58,7 @@ test "every voice that takes pan moves, and the others refuse it" {
     let book = Book.new()
     let still: Vec<str> = []
     for p in book.parts {
-        if p.place == "" { continue }
+        if p.place == "" || p.name == "sample" { continue }
         if !(for f in book.fields("layer", p.name) { if f.name == "pan" { break true } } else { false }) { still.push(p.name.clone()); continue }
         let b = layers(js("{\"id\":\"v\",\"layers\":[{\"voice\":\"${p.name}\",\"pan\":0.9}]}"), 1, book)[0].buf
         let (left, right) = (0.0f64, 0.0f64)

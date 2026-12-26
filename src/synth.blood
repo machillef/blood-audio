@@ -61,6 +61,15 @@ pub fn layers(s: std.json.Value, take: u64, book: Book) -> Vec<Stem> {
     for one in all {
         let voice = word(one, "voice")
         let p = filled(one, book.fields("layer", voice))
+        if voice == "sample" {
+            for (file, buf, _) in book.samples {
+                if file != word(p, "file") { continue }
+                let rate = num(p, "rate") * bend
+                let cap = if num(p, "ms") == 0.0 { 60000.0 } else { num(p, "ms") }
+                let length = cap.min(buf.frames().to_f64() * 1000.0 / buf.sample_rate.to_f64() / rate)
+                p = merged(p, obj().put("ms", std.json.Value.from_f64(length)).put("rate", std.json.Value.from_f64(rate)).done())
+            }
+        }
         let (db, late, shine) = (rng.range_f64(-1.0, 1.0), rng.range_f64(0.0, 1.0), rng.range_f64(-1.0, 1.0))
         let start = num(p, "at")
         let gain = num(p, "gain")
@@ -69,7 +78,9 @@ pub fn layers(s: std.json.Value, take: u64, book: Book) -> Vec<Stem> {
             gain += db * num(vary, "gain")
             if !at(p, "bright").is_null() { p = merged(p, obj().put("bright", std.json.Value.from_f64((num(p, "bright") + shine * num(vary, "bright")).max(0.0).min(1.0))).done()) }
         }
-        end = end.max(start + num(p, "ms") + (if scored(book, voice) { 500.0 } else { 20.0 }) + ring)
+        let fx = at(p, "fx")
+        let tail = if !at(fx, "space").is_null() || !at(fx, "delay").is_null() { at(fx, "tail").as_f64() ?? 1000.0 } else { 0.0 }
+        end = end.max(start + num(p, "ms") + (if voice == "analog" { 1500.0 } else if scored(book, voice) { 500.0 } else { 20.0 }) + ring + tail)
         plans.push((p, start, gain))
     }
     let length = if num(s, "seconds") > 0.0 { num(s, "seconds") * 1000.0 } else { end.max(1.0) }
@@ -78,14 +89,52 @@ pub fn layers(s: std.json.Value, take: u64, book: Book) -> Vec<Stem> {
         let (p, start, gain) = plans[i]
         let from = nothing(ms(length))
         from.rng = seed_of(seed, take, i + 1)
-        if scored(book, word(p, "voice")) {
+        if word(p, "voice") == "analog" {
+            let patch = match word(p, "patch") {
+                k if k == "strings" => audio.AnalogPatch.juno_strings()
+                k if k == "brass" => audio.AnalogPatch.cs80_brass_pad()
+                k if k == "drone" => audio.AnalogPatch.horror_drone()
+                _ => audio.AnalogPatch.moog_lead_or_bass()
+            }
+            let synth = audio.AnalogPolySynth.with_config(patch, 1, 48000.0, from.rng)
+            let hz = (hz_of(at(p, "hz")) * bend).to_f32()
+            let stop = audio.ns_to_frame(ms(start + num(p, "ms")), audio.SR)
+            let (left, right) = audio.equal_power_pan(part(p, "pan"))
+            synth.note_on(hz, 0.8)
+            for k in audio.ns_to_frame(ms(start), audio.SR)..from.frames() {
+                if k == stop { synth.note_off(hz) }
+                let (l, r) = synth.step_stereo()
+                from.samples[k * 2] = l * left * gain_of(gain).to_f32()
+                from.samples[k * 2 + 1] = r * right * gain_of(gain).to_f32()
+            }
+        } else if word(p, "voice") == "sample" {
+            for (file, buf, _) in book.samples {
+                if file != word(p, "file") { continue }
+                let step = num(p, "rate") * buf.sample_rate.to_f64() / 48000.0
+                let begin = audio.ns_to_frame(ms(start), audio.SR)
+                let pan = part(p, "pan")
+                let stop = std.num.min(from.frames(), begin + audio.ns_to_frame(ms(num(p, "ms")), audio.SR))
+                if stop <= begin { continue }
+                // Fade a trimmed recording before effects, even if another layer rings on.
+                let cut = (stop - begin).to_f64() * step + 0.5 < buf.frames().to_f64()
+                let level = gain_of(gain).to_f32()
+                for k in begin..stop {
+                    let (l, r) = audio.sinc_stereo_bandlimited(buf.samples, buf.frames(), (k - begin).to_f64() * step, step)
+                    let g = if cut { level * ((stop - k - 1).to_f32() / 240.0).min(1.0) } else { level }
+                    from.samples[k * 2] = l * g * (1.0 - pan.max(0.0))
+                    from.samples[k * 2 + 1] = r * g * (1.0 + pan.min(0.0))
+                }
+            }
+        } else if scored(book, word(p, "voice")) {
             let sc = audio.Score.new(audio.Groove.straight(120.0).with_seed(from.rng), audio.Key.minor(0), ms(length))
             sc.sidechain_pump_db(0.0)
             let midi = 69.0 + 12.0 * std.f64.log2(hz_of(at(p, "hz")) * bend / 440.0)
             note(mut sc, p, ms(start), ms(num(p, "ms")), if at(p, "hz").is_null() { 12.0 * std.f64.log2(bend) } else { midi }, 0.8, part(p, "pan"), from.rng)
             from.mix_buffer(sc.bounce_raw(audio.KitBank.empty()), 0, gain.to_f32())
         } else { strike(mut from, p, ms(start), bend, gain_of(gain)) }
-        out.push(Stem { name: word(p, "id"), buf: audio.sfx.Track.to_buffer(move from) })
+        let buf = audio.sfx.Track.to_buffer(move from)
+        if !at(p, "fx").is_null() { process_layer(mut buf, filled(at(p, "fx"), book.fields("fx", "")), start, num(p, "ms")) }
+        out.push(Stem { name: word(p, "id"), buf })
     }
     out
 }
@@ -163,9 +212,30 @@ priv fn ease(mut buf: audio.Buffer) {
     for i in 0..b { let g = i.to_f32() / b.to_f32(); let k = (n - 1 - i) * 2; buf.samples[k] *= g; buf.samples[k + 1] *= g }
 }
 
+struct Section { name: str, first: u64, bars: u64, at_ns: u64, grid: audio.BeatGrid, gain: f64, offset: i32 }
+fn timeline(m: std.json.Value) -> Vec<Section> {
+    let out: Vec<Section> = []
+    let rows = items(at(m, "sections"))
+    if rows.len() == 0 { rows.push(obj().put("id", text("main")).put("bars", at(m, "bars")).done()) }
+    let (first, time) = (0u64, 0u64)
+    for s in rows {
+        let grid = audio.BeatGrid { bpm: at(s, "bpm").as_f64() ?? num(m, "bpm"), beats_per_bar: whole(m, "beats", 4).to_u32(), steps_per_beat: whole(m, "division", 4).to_u32() }
+        let bars = whole(s, "bars", 4)
+        out.push(Section { name: word(s, "id"), first, bars, at_ns: time, grid, gain: num(s, "gain"), offset: whole(s, "degree", 1).to_i32() - 1 })
+        first += bars
+        time += grid.bars_ns(bars.to_u32())
+    }
+    out
+}
+fn duration_ns(parts: [Section]) -> u64 {
+    let last = parts[parts.len() - 1]
+    last.at_ns + last.grid.bars_ns(last.bars.to_u32())
+}
 /// Puts every note of a piece on the timeline.
 priv fn arrange(m: std.json.Value, book: Book) -> audio.Score {
-    let grid = audio.BeatGrid { bpm: num(m, "bpm"), beats_per_bar: whole(m, "beats", 4).to_u32() }
+    let sections = timeline(m)
+    let progression = items(at(m, "progression"))
+    let grid = sections[0].grid
     let groove = audio.Groove { grid, swing_pct: part(m, "swing"), humanize_ms: part(m, "humanize"), seed: seed_of(whole(m, "seed", 1), 0, 0) }
     let root: u8 = match word(m, "key") {
         k if k == "C#" || k == "Db" => 1, k if k == "D" => 2, k if k == "D#" || k == "Eb" => 3, k if k == "E" => 4, k if k == "F" => 5, k if k == "F#" || k == "Gb" => 6
@@ -177,19 +247,21 @@ priv fn arrange(m: std.json.Value, book: Book) -> audio.Score {
     } }
     let bars = whole(m, "bars", 4)
     let tail = ms(num(m, "tail") * 1000.0)
-    let sc = audio.Score.new(groove, key, grid.bars_ns(bars.to_u32()) + tail)
+    let sc = audio.Score.new(groove, key, duration_ns(sections) + tail)
     sc.sidechain_pump_db(part(m, "pump"))
     sc.master_target(part(m, "lufs"), part(m, "peak"))
     if num(m, "space") > 0.0 { sc.space(part(m, "space"), 18.0, 0.5, 1.0) }
-    let bar = whole(m, "beats", 4) * 4
+    let bar = grid.steps_per_bar().to_u64()
     let tracks = items(at(m, "tracks"))
     for k in 0..tracks.len() {
         let t = filled(tracks[k], book.fields("track", word(tracks[k], "voice")))
-        let (steps, vels, drum) = (bare(word(t, "steps")), bare(word(t, "vels")), word(t, "voice") == "drum")
+        let (steps, vels, drum) = (track_steps(m, t), bare(word(t, "vels")), word(t, "voice") == "drum")
         let last = if whole(t, "to", 0) == 0 { bars } else { std.num.min(whole(t, "to", 0), bars) }
         let from = (whole(t, "from", 1) - 1) * bar
         let to = last * bar
         let stack: Vec<i32> = match word(t, "chord") { c if c == "power" => [0, 4], c if c == "triad" => [0, 2, 4], c if c == "open" => [0, 4, 9], _ => [0] }
+        let section: u64 = 0
+        let clock = groove
         for i in from..to {
             let n = i - from
             let c = steps.byte(n % steps.len())
@@ -198,11 +270,23 @@ priv fn arrange(m: std.json.Value, book: Book) -> audio.Score {
             if !cell.hit { continue }
             let hold: u64 = 1
             while i + hold < to && steps.byte((n + hold) % steps.len()) == '~' { hold += 1 }
-            let start = groove.step_time_ns(i.to_u32(), k.to_u32() + 1)
-            let long = ((hold * grid.step_ns()).to_f64() * num(t, "length")).to_u64()
+            while section + 1 < sections.len() && i / bar >= sections[section + 1].first { section += 1 }
+            let part_now = sections[section]
+            clock.grid = part_now.grid
+            let start = part_now.at_ns + clock.step_time_ns((i - part_now.first * bar).to_u32(), k.to_u32() + 1)
+            let ns = 0u64
+            let cursor = section
+            for step in i..i + hold {
+                if cursor + 1 < sections.len() && step / bar >= sections[cursor + 1].first { cursor += 1 }
+                ns += sections[cursor].grid.step_ns()
+            }
+            let long = (ns.to_f64() * num(t, "length")).to_u64()
+            let shift = if at(t, "follow").as_bool() ?? false {
+                part_now.offset + (if progression.len() == 0 { 0 } else { (progression[(i / bar) % progression.len()].as_u64() ?? 1).to_i32() - 1 })
+            } else { 0 }
             for j in 0..(if drum { 1 } else { stack.len() }) {
-                let midi = if drum { 0.0 } else { key.degree_midi(cell.degree.to_i32() + stack[j], whole(t, "octave", 4).to_i32()).to_f64() }
-                let level = (cell.vel.to_f64() * gain_of(num(t, "gain")) * (if stack.len() > 1 && !drum { 0.7 } else { 1.0 })).to_f32()
+                let midi = if drum { 0.0 } else { key.degree_midi(cell.degree.to_i32() + stack[j] + shift, whole(t, "octave", 4).to_i32()).to_f64() }
+                let level = (cell.vel.to_f64() * gain_of(num(t, "gain") + part_now.gain) * (if stack.len() > 1 && !drum { 0.7 } else { 1.0 })).to_f32()
                 let spread = if stack.len() > 1 && !drum { (j.to_f32() - 0.5 * (stack.len() - 1).to_f32()) * 0.3 } else { 0.0 }
                 note(mut sc, t, start, long, midi, level, part(t, "pan") + spread, seed_of(groove.seed, k, i * 8 + j))
             }

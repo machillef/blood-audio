@@ -18,6 +18,11 @@ sound: A sound effect: layers that are mixed, brought to one loudness and kept b
   vary object - {'pitch': semitones, 'gain': dB, 'time': ms, 'bright': 0..1}, how far the other takes may stray.
   room 0..1 0 Early reflections of a small room.
   channels #1..2 2 1 for a sound that the game places in space. Its loudness counts as heard from two speakers.
+  bus text sfx Mixer group, for example ui, ambience, speech or movement.
+  cooldown #0..60000 0 Minimum interval between starts in ms.
+  priority #0..100 50 Higher priorities win when voices run out.
+  polyphony #1..128 16 Maximum simultaneous instances.
+  duck 0..36 0 Lower the music by this many dB while playing.
   lufs -60..-6 -18 Loudness to reach.
   peak -20..-1 -1.5 Highest true peak in dBTP.
   allow list - Codes of findings to accept for it.
@@ -33,7 +38,11 @@ music: A piece of music: tracks of steps over bars.
   key C|C#|Db|D|D#|Eb|E|F|F#|Gb|G|G#|Ab|A|A#|Bb|B C The root of the scale.
   scale major|minor|dorian|pentatonic|phrygian|locrian|harmonic_minor|diminished minor Steps count along it. pentatonic is the minor one.
   bars #1..128 4 Length.
-  beats #2..7 4 Beats in a bar. A beat has 4 steps.
+  beats #2..7 4 Beats in a bar.
+  division 1|2|3|4|6|8 4 Steps in each beat. Use 3 or 6 for triplets.
+  patterns object - Named step strings for track sequences.
+  sections list - Consecutive sections with id, bars and optional bpm, gain and degree. Must fill the piece.
+  progression list - One scale degree per bar, repeated. Applies to melodic tracks with follow true.
   loop flag true Fold the ring-out into the start, so that it repeats without a seam.
   tail 0..12 2 Seconds of ring-out after the last bar.
   swing 50..75 50 Percent. 50 is straight, 67 is a shuffle.
@@ -44,16 +53,61 @@ music: A piece of music: tracks of steps over bars.
   lufs -60..-6 -16 Loudness to reach.
   peak -20..-1 -1.5 Highest true peak in dBTP.
   allow list - Codes of findings to accept for it.
+bus: One group in the offline mix.
+  id text ! master, sfx, music or the bus of a sound.
+  gain -80..12 0 Gain in dB.
+  mute flag false Silence this bus.
+event: One timed event for mix.
+  id text ! Sound or music id.
+  at 0..600000 ! Start in milliseconds.
+  ms 1..600000 - Duration in milliseconds. Loops repeat as needed.
+  gain -80..12 0 Gain in dB.
+  pan -1..1 0 Position across the stereo field.
+  distance 0..1000 1 Inverse-distance attenuation beyond one unit.
+  variation #1..32 - Explicit take, otherwise cycle.
+section: A stretch of bars.
+  id text ! Section name.
+  bars #1..128 ! Duration in bars.
+  bpm 30..300 - Tempo, otherwise the main tempo.
+  degree #1..15 1 Root degree for tracks with follow true, added to progression as an offset.
+  gain -48..6 0 Velocity change in dB.
+fx: Processing on one sound layer. Times in ms.
+  attack 0..60000 0 Fade in.
+  decay 0..60000 0 Time to reach sustain.
+  sustain 0..1 1 Level after decay.
+  release 0..60000 0 Fade before the gate ends.
+  lowpass 20..18000 - Low-pass cutoff in Hz.
+  highpass 20..18000 - High-pass cutoff in Hz.
+  eq_hz 20..18000 1000 Centre of the EQ band.
+  eq_db -18..18 0 EQ gain.
+  drive 0..1 0 Tape saturation.
+  distortion 0..1 0 Distortion drive.
+  chorus 0..1 0 Chorus mix.
+  delay 1..900 - Ping-pong delay time.
+  feedback 0..0.85 0.3 Delay feedback.
+  space room|hall|cave|outside - Reverb character.
+  wet 0..1 0.25 Delay and reverb level.
+  tail 0..12000 1000 Extra time for delay or reverb.
+  lfo 0..40 0 Modulation rate in Hz.
+  tremolo 0..1 0 Amplitude modulation depth.
+  vibrato 0..12 0 Pitch modulation in semitones.
+  wobble 0..4 0 Low-pass modulation in octaves.
+  gain_to -60..12 0 Final gain offset in dB.
+  pitch_to -24..24 0 Final pitch offset in semitones.
+  cutoff_to 20..18000 - Final low-pass cutoff in Hz.
 layer: One voice of a sound.
   id text - Its name inside the sound. Defaults to the voice.
   voice text ! One of the voices.
   at 0..60000 0 Milliseconds after the start.
   gain -60..12 0 dB in the mix.
   pan -1..1 0 Left to right.
+  fx object - Envelope, filters, modulation, saturation and space. See fx.
 track: One voice of a piece of music.
   id text - Its name inside the piece. Defaults to the voice.
   voice text ! One of the voices.
-  steps text ! 16ths, repeated to the end. Spaces and | are ignored. 1-9 and a-f are steps of the scale, ~ holds, . rests. For drum: x, X loud, o soft.
+  steps text - Repeated grid or use sequence. Spaces and | are ignored. 1-9 and a-f are scale degrees, ~ holds, . rests. Drum: x, X loud, o soft.
+  sequence list - Ordered names from patterns, concatenated and repeated instead of steps.
+  follow flag false Follow progression and section degree.
   vels text - Loudness of each step, repeated: 1-9, X, x, o, or . for the default.
   octave #0..8 4 Octave of step 1. 4 starts at middle C.
   chord none|power|triad|open none Play a chord of the scale on each step.
@@ -62,6 +116,14 @@ track: One voice of a piece of music.
   to #0..128 0 Last bar. 0 is the end.
   gain -40..3 0 dB.
   pan -1..1 0 Left to right.
+analog sound: An analog synth with a choice of plucked lead, string pad, brass and drone.
+  patch lead|strings|brass|drone lead Analog character.
+  hz pitch A3 Pitch.
+  ms 20..20000 700 Gate length.
+sample sound: A local WAV relative to the project, mixed at its native pitch by default.
+  file text ! Relative WAV path.
+  ms 0..60000 0 Duration limit, 0 uses the file length up to 60 seconds.
+  rate 0.25..4 1 Playback rate.
 strike sound: A struck object with 8 ringing modes.
   material wood|glass|metal|bell|felt wood What it is made of.
   hz pitch 220 Pitch in Hz or as a note such as 'C5'.
@@ -215,7 +277,7 @@ pub fn parts() -> Vec<Part> {
 }
 
 /// The table, read once for each command.
-pub struct Book { pub parts: Vec<Part> }
+pub struct Book { pub parts: Vec<Part>, samples: Vec<(str, audio.Buffer, str)> = [] }
 pub fn Book.new() -> Book { Book { parts: parts() } }
 fn Book.find(b: Book, name: str) -> Option<u64> { for i in 0..b.parts.len() { if b.parts[i].name == name { break .Some(i) } } else { .None } }
 /// The fields that a layer or track with this voice shares with the others.

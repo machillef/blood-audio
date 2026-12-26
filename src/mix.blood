@@ -1,0 +1,149 @@
+namespace blood_audio
+
+struct Cue { clip: u64, start: u64, end: u64, gain: f32, pan: f32, priority: u64, duck: f32, cut: bool = false }
+priv fn bus_gain(buses: [std.json.Value], name: str) -> f32 {
+    for b in buses {
+        if word(b, "id") == name { return if at(b, "mute").as_bool() ?? false { 0.0 } else { audio.db_to_lin(part(b, "gain")) } }
+    }
+    1.0
+}
+
+/// Process events in time order so cooldown, stealing and round-robin takes are repeatable.
+fn mix_events(args: std.json.Value, book: Book) -> Reply needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let path = word(args, "file")
+    let out = word(args, "out")
+    if out != "" && !is_wav(out) { fail bad("mix out must end in .wav") }
+    let limit = wants(args, "limit", 128)? ?? 32
+    let events = items(at(args, "scenario"))
+    if events.len() == 0 || events.len() > 4096 { fail bad("scenario needs 1 to 4096 events") }
+    let p = load(path, book)?
+    let buses = items(at(args, "buses"))
+    let seen: Vec<str> = []
+    for b in buses {
+        sound_fields(b, book.fields("bus", ""), "bus")?
+        let id = word(b, "id")
+        if seen.contains(id) || !(id == "sfx" || id == "master" || id == "music" || (for s in p.sounds { if word(s, "bus") == id && id != "" { break true } } else { false })) {
+            fail bad("repeated or unknown bus $id")
+        }
+        seen.push(id)
+    }
+    let ids: Vec<str> = []
+    let prev = 0.0f64
+    for e in events {
+        sound_fields(e, book.fields("event", ""), "event")?
+        if num(e, "at") < prev { fail bad("events must be ordered by at") }
+        prev = num(e, "at")
+        let id = word(e, "id")
+        if !ids.contains(id) { let _ = p.item(id)?; ids.push(id) }
+    }
+    let bank: Vec<Heard> = []
+    for id in ids { bank.push(hear(obj().put("file", text(path)).put("cache", at(args, "cache")).put("id", text(id)).done(), book)?) }
+    let cues: Vec<Cue> = []
+    let refs: Vec<u64> = []
+    let drops: Vec<std.json.Value> = []
+    let risks: Vec<std.json.Value> = []
+    let (frames, peak_voices) = (0u64, 0u64)
+    for e in events {
+        let id = word(e, "id")
+        let index = for i in 0..ids.len() { if ids[i] == id { break i } } else { 0u64 }
+        let (v, music) = p.item(id)?
+        let start = audio.ns_to_frame(ms(num(e, "at")), audio.SR)
+        let priority = whole(v, "priority", if music { 100 } else { 50 })
+        let active: Vec<u64> = []
+        let same: Vec<u64> = []
+        let (count_id, last) = (0u64, 0u64)
+        for i in 0..cues.len() {
+            if refs[i] == index { count_id += 1; last = i }
+            if cues[i].end <= start { continue }
+            active.push(i)
+            if refs[i] == index { same.push(i) }
+        }
+        let n = bank[index].clips.len()
+        let take = whole(e, "variation", 1 + count_id % n)
+        if take > n { fail bad("$id has no variation $take") }
+        let c = bank[index].clips[take - 1]
+        let length = if at(e, "ms").is_null() { c.buf.frames() } else { audio.ns_to_frame(ms(num(e, "ms")), audio.SR) }
+        let end = start + (if c.looped { length } else { std.num.min(length, c.buf.frames()) })
+        if end > 28800000 || c.buf.frames() == 0 { fail bad("mix must fit in 600 seconds and use nonempty clips") }
+        let reason = "".clone()
+        if count_id > 0 && start - cues[last].start < whole(v, "cooldown", 0) * 48 { reason = "cooldown" }
+        let full = same.len() >= whole(v, "polyphony", 16)
+        if reason == "" && (full || active.len() >= limit) {
+            let candidates = if full { same } else { active }
+            let victim = candidates[0]
+            for i in candidates { if cues[i].priority < cues[victim].priority { victim = i } }
+            if cues[victim].priority > priority { reason = "priority" }
+            else {
+                cues[victim].end = start
+                cues[victim].cut = true
+                drops.push(obj().put("id", text(ids[refs[victim]])).put("at", at(e, "at")).put("reason", text("stolen")).done())
+            }
+        }
+        if reason != "" { drops.push(obj().put("id", text(id)).put("at", at(e, "at")).put("reason", text(reason)).done()); continue }
+        let group = word(v, "bus")
+        let gain = audio.db_to_lin(part(e, "gain")) / part(e, "distance").max(1.0) * bus_gain(buses, "master") * bus_gain(buses, if music { "music" } else { "sfx" })
+        if group != "" && group != "sfx" { gain *= bus_gain(buses, group) }
+        let report = bank[index].reports[take - 1].qa
+        let voices = 1u64
+        for k in active {
+            if cues[k].end <= start { continue }
+            voices += 1
+            let other = bank[refs[k]].reports[cues[k].clip].qa
+            let repeated = refs[k] == index && cues[k].clip == take - 1
+            let diff = (report.mid_db + audio.lin_to_db(gain.to_f64())) - (other.mid_db + audio.lin_to_db(cues[k].gain.to_f64()))
+            if (repeated || diff.abs() >= 10.0) && risks.len() < 128 {
+                risks.push(obj().put("at", at(e, "at")).put("first", text(ids[refs[k]])).put("second", text(id)).put("mid_delta_db", about(diff)).put("risk", text(if repeated { "repeat" } else { "masking" })).done())
+            }
+        }
+        peak_voices = std.num.max(voices, peak_voices)
+        frames = std.num.max(frames, end)
+        refs.push(index)
+        cues.push(Cue { clip: take - 1, start, end, gain, pan: part(e, "pan"), priority, duck: if gain == 0.0 { 0.0 } else { part(v, "duck") }, cut: length < c.buf.frames() || length > c.buf.frames() && c.looped })
+    }
+    let buf = audio.Buffer.silent(audio.SR, frames)
+    let duck = Vec.filled(frames, 1.0f32)
+    for k in 0..cues.len() {
+        let q = cues[k]
+        if q.duck == 0.0 || q.end <= q.start { continue }
+        let floor = audio.db_to_lin(-q.duck)
+        for i in q.start..std.num.min(frames, q.end + 7200) {
+            let weight = if i >= q.end { 1.0 - (i - q.end).to_f32() / 7200.0 } else { ((i - q.start).to_f32() / 480.0).min(1.0) }
+            duck[i] = duck[i].min(1.0 - weight * (1.0 - floor))
+        }
+    }
+    for k in 0..cues.len() {
+        let q = cues[k]
+        let c = bank[refs[k]].clips[q.clip]
+        let (l, r) = if c.mono { audio.equal_power_pan(q.pan) } else { (1.0 - q.pan.max(0.0), 1.0 + q.pan.min(0.0)) }
+        for i in q.start..q.end {
+            let j = (i - q.start) % c.buf.frames() * 2
+            let gain = q.gain * (if c.music { duck[i] } else { 1.0 })
+            if q.cut { gain *= ((q.end - i - 1).to_f32() / 240.0).min(1.0) }
+            buf.samples[2 * i] += c.buf.samples[j] * gain * l
+            buf.samples[2 * i + 1] += c.buf.samples[j + 1] * gain * r
+        }
+    }
+    let clip = Clip { id: "mix", music: true, take: 1, takes: 1, mono: false, looped: false, buf, aim: Aim {} }
+    let raw = examine(clip, [])
+    let pre = raw.json(clip)
+    let first = for i in 0..clip.buf.frames() { if clip.buf.samples[2 * i].abs().max(clip.buf.samples[2 * i + 1].abs()) >= 1.0 { break about(i.to_f32() / 48.0) } } else { .Null }
+    let master = at(args, "master").as_bool() ?? true
+    if master {
+        let glue = audio.GlueCompressor.new(-8.0, 4.0, 0.0, 1.0)
+        for i in 0..frames {
+            let (l, r) = glue.step(clip.buf.samples[2 * i], clip.buf.samples[2 * i + 1])
+            clip.buf.samples[2 * i] = l
+            clip.buf.samples[2 * i + 1] = r
+        }
+        let limited = Vec.filled(2 * frames, 0.0f32)
+        audio.apply_true_peak_limiter(clip.buf.samples, mut limited, audio.SR, 1.0, gain_of(-1.5))
+        clip.buf.samples = move limited
+    }
+    let final = examine(clip, [])
+    let data = tally(obj().put("pre", pre).put("first_over_ms", first).put("post", final.json(clip)).put("master", flag(master)).put("peak_voices", count(peak_voices)).put("dropped", list(drops)).put("risks", list(risks)).put("findings", list([f.json() for f in final.findings])), final.findings)
+    if at(args, "strict").as_bool() ?? false {
+        for f in final.findings { if f.level == "error" { fail Fault { code: "qa_failed", says: f.says.clone(), hint: f.hint.clone() } } }
+    }
+    if out != "" { write_file(out, encode(clip.buf, false, 24)?)?; data = (move data).put("file", text(out)) }
+    Reply { data: (move data).done() }
+}

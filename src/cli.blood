@@ -1,7 +1,7 @@
 /// The command line: turns words into the arguments of a command, runs it, and prints its JSON.
 namespace blood_audio
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 const USAGE: str = "blood-audio makes sound effects and music from JSON files, checks them and draws them.
 
   blood-audio COMMAND FILE [--argument value ...]
