@@ -1,0 +1,74 @@
+namespace blood_audio
+
+/// Recipe name, mixer bus, target LUFS and the layers. Expansion produces an ordinary edit.
+const RECIPES: str = r#"
+ui.hover ui -28 [{"voice":"tap","hz":950,"to":730,"ms":30}]
+ui.click ui -23 [{"voice":"tap","hz":840,"to":290,"ms":48},{"voice":"strike","material":"felt","ms":70,"gain":-9}]
+ui.confirm ui -21 [{"voice":"chime","hz":"D6","ms":165},{"voice":"glass","hz":"A6","at":76,"gain":-5}]
+ui.error ui -21 [{"voice":"chip","hz":"D4","slide":-5,"ms":120},{"voice":"chip","hz":"A3","at":148,"ms":95}]
+ui.purchase ui -20 [{"voice":"strike","material":"bell","hz":1520},{"voice":"chime","hz":2050,"at":44}]
+notification.message ui -22 [{"voice":"glass","hz":"F5","ms":460},{"voice":"chime","hz":"C6","at":110,"ms":290}]
+notification.alarm ui -18 [{"voice":"tone","hz":810,"to":1310,"ms":220},{"voice":"tone","hz":810,"to":1310,"ms":220,"at":290}]
+foley.key movement -26 [{"voice":"tap","hz":470,"to":160,"ms":34},{"voice":"clack","count":2,"ms":66,"gain":-9}]
+foley.paper movement -26 [{"voice":"scrape","hz":2500,"to":5700,"ms":185},{"voice":"brush","at":124,"hz":5400,"gain":-7}]
+foley.door movement -21 [{"voice":"strike","material":"wood","hz":102,"ms":320},{"voice":"clack","count":3,"ms":140,"at":28}]
+step.wood movement -24 [{"voice":"strike","material":"wood","hz":265,"ms":104},{"voice":"tap","hz":140,"to":75,"at":18,"fx":{"highpass":65}},{"voice":"scrape","hz":1250,"to":820,"ms":68,"gain":-7}]
+step.stone movement -24 [{"voice":"tap","hz":300,"to":125,"ms":84},{"voice":"scrape","hz":1400,"to":3100,"ms":110,"gain":-8}]
+step.dirt movement -25 [{"voice":"tap","hz":140,"to":58,"ms":108},{"voice":"scrape","hz":710,"to":470,"ms":154,"gain":-6}]
+step.ice movement -25 [{"voice":"strike","material":"glass","hz":680,"ms":74},{"voice":"scrape","hz":4000,"to":2000,"ms":120}]
+step.water movement -24 [{"voice":"brush","hz":700,"ms":230},{"voice":"air","hz":590,"to":3100,"ms":220},{"voice":"tap","hz":300,"to":610,"at":85}]
+movement.jump movement -23 [{"voice":"tap","hz":155,"to":265},{"voice":"air","hz":320,"to":1600,"ms":230}]
+movement.land movement -19 [{"voice":"sub","hz":122,"to":53},{"voice":"brush","hz":1080,"ms":175},{"voice":"strike","hz":204,"ms":100}]
+weather.wind ambience -30 [{"voice":"air","hz":300,"to":780,"ms":4700,"fx":{"lfo":0.6,"tremolo":0.55}},{"voice":"air","hz":1450,"to":400,"ms":5300,"gain":-8,"pan":0.45}]
+weather.rain ambience -29 [{"voice":"air","hz":4600,"to":5800,"ms":6200,"q":0.55},{"voice":"air","hz":2800,"to":2400,"ms":5900,"pan":-0.45}]
+weather.thunder ambience -19 [{"voice":"boom","hz":64,"ms":2400,"gain":-10,"fx":{"space":"cave","tail":2300}},{"voice":"scrape","hz":1700,"to":140,"ms":680},{"voice":"strike","hz":215,"ms":450}]
+wildlife.bird ambience -27 [{"voice":"tone","hz":1800,"to":3380,"ms":144},{"voice":"tone","hz":2900,"to":1600,"ms":110,"at":164}]
+ambience.forest ambience -30 [{"voice":"air","hz":620,"to":910,"ms":5000},{"voice":"tone","hz":2100,"to":2900,"at":1250,"ms":130,"pan":-0.7,"gain":-14},{"voice":"tone","hz":3100,"to":2000,"ms":180,"at":1460,"gain":-15}]
+ambience.cave ambience -29 [{"voice":"air","hz":145,"to":305,"ms":4200},{"voice":"tap","hz":790,"to":1380,"fx":{"space":"cave","wet":0.6}}]
+vehicle.engine sfx -23 [{"voice":"reese","hz":60,"ms":1900,"fx":{"lfo":6,"vibrato":0.6,"pitch_to":7}},{"voice":"air","hz":200,"to":580,"ms":2100}]
+vehicle.brake sfx -21 [{"voice":"scrape","hz":4200,"to":1050,"ms":750},{"voice":"tone","hz":1300,"to":410,"ms":550,"gain":-8}]
+machine.servo sfx -24 [{"voice":"tone","hz":410,"to":900,"ms":280},{"voice":"brush","hz":900,"ms":260},{"voice":"tap","at":242}]
+machine.lock sfx -21 [{"voice":"clack","count":3,"ms":110},{"voice":"strike","material":"metal","at":88,"hz":320}]
+scifi.laser sfx -20 [{"voice":"chip","hz":1850,"slide":-27,"ms":165},{"voice":"air","hz":3900,"to":500,"ms":210}]
+scifi.shield sfx -20 [{"voice":"glass","hz":415,"fx":{"chorus":0.42}},{"voice":"tone","hz":170,"to":650,"ms":460}]
+impact.metal sfx -18 [{"voice":"strike","material":"metal","hz":288,"ms":640},{"voice":"brush","hz":3200,"ms":75}]
+impact.explosion sfx -16 [{"voice":"boom","hz":50,"ms":1400,"gain":-5},{"voice":"air","hz":1900,"to":100,"ms":780},{"voice":"tap","hz":290,"to":52}]
+combat.sword combat -19 [{"voice":"air","hz":610,"to":3800,"ms":105},{"voice":"strike","material":"metal","at":82,"hz":445,"ms":410}]
+combat.arrow combat -22 [{"voice":"string","hz":169,"damping":0.8},{"voice":"air","hz":900,"to":3200,"ms":155,"pan_to":0.6}]
+magic.fireball sfx -18 [{"voice":"air","hz":240,"to":1600,"ms":530,"fx":{"drive":0.4}},{"voice":"boom","at":295,"ms":670},{"voice":"scrape","hz":900,"to":120,"ms":610}]
+magic.frost sfx -21 [{"voice":"glass","hz":1046,"detune":15},{"voice":"strike","material":"glass","hz":1810,"at":86},{"voice":"air","hz":4900,"to":2600,"ms":380}]
+magic.heal sfx -22 [{"voice":"chime","hz":"D5"},{"voice":"chime","hz":"F5","at":88},{"voice":"glass","hz":"A5","at":176,"fx":{"space":"hall"}}]
+"#
+fn preset(args: std.json.Value, book: Book) -> Reply needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let path = word(args, "file")
+    let kind = word(args, "type")
+    let rows = [line.split(" ") for line in RECIPES.lines() if line != ""]
+    if args.len() == 0 { return Reply { data: obj().put("presets", list([text(row[0]) for row in rows])).done() } }
+    if path == "" || kind == "" { fail bad("preset needs file and type, or no arguments to list recipes") }
+    let row = for row in rows { if row[0] == kind { break row.clone() } } else { fail bad("unknown preset $kind. Run preset without arguments to list them.") }
+    let id = if word(args, "id") == "" { kind.replace(".", "_") } else { word(args, "id") }
+    if load(path, book)?.find(id).is_some() { fail Fault { code: "id_taken", says: "$id already exists. Choose another id." } }
+    let size = match word(args, "size") {
+        s if s == "small" => 0.7f64, s if s == "large" => 1.5f64, s if s == "" || s == "medium" => 1.0f64
+        _ => fail bad("size must be small, medium or large")
+    }
+    let power = at(args, "power").as_f64() ?? 0.5
+    if power < 0.0 || power > 1.0 { fail bad("power must be between 0 and 1") }
+    let recipe = try { std.json.Value.parse(row[3])? } catch { _ => fail bad("invalid built-in preset") }
+    let layers: Vec<std.json.Value> = []
+    for one in items(recipe) {
+        let layer = one.clone()
+        if size != 1.0 {
+            let p = filled(one, book.fields("layer", word(one, "voice")))
+            let patch = obj().put("at", about((num(p, "at") * size).to_f32())).put("ms", about((num(p, "ms") * size).min(if word(p, "voice") == "boom" { 2600.0 } else { 20000.0 }).to_f32()))
+            for k in ["hz", "to"] { if !at(p, k).is_null() { patch = (move patch).put(k, about((hz_of(at(p, k)) / size).max(20.0).to_f32())) } }
+            layer = merged(one, (move patch).done())
+        }
+        layers.push(layer)
+    }
+    let vary = obj().put("pitch", exact(1.2)).put("gain", count(2)).put("time", count(5)).done()
+    let target = (std.num.parse_f64(row[2]) ?? -22.0) + 8.0 * (power - 0.5)
+    let change = obj().put("do", text("sound")).put("id", text(id)).put("bus", text(row[1])).put("lufs", about(target.to_f32())).put("variations", count(wants(args, "variations", 32)? ?? 1)).put("vary", vary).put("layers", list(layers)).done()
+    let result = edit(path, [change.clone()], at(args, "dry").as_bool() ?? false, book)?
+    Reply { data: merged(result.data, obj().put("recipe", change).done()) }
+}

@@ -1,11 +1,11 @@
 ---
 name: blood-audio
-description: Make, check, draw and render game sound effects and seamless music loops from JSON files using blood-audio, over MCP or the command line. Use to design a sound with variations or a short loop, to measure loudness, true peak, clicks and loop seams of any .wav, to see a sound as a wave and spectrogram, or to export a sound bank for a web game.
+description: Author procedural audio, arrange adaptive music, process local WAV recordings, audit sound banks, simulate timed mixes and export WAV or Opus for apps, media and games. Use blood-audio via MCP or CLI for headless synthesis, measurement, visualization and delivery.
 ---
 
 # blood-audio
 
-A project is one JSON file with `sounds` and `music`. Everything is synthesised, no samples. MCP tools and CLI commands have the same names, arguments and answers.
+A version 1 project has `sounds` and `music`. MCP tools and CLI commands share names, arguments and results. Prefer `structuredContent`. Use `schema` for a project schema, `schema` with `changes: true` for edit batches. `migrate` upgrades unversioned projects; try `dry` first.
 
 - **MCP tools listed?** Use them. `visualize` shows you the picture directly. Give `out` as well to keep a PNG.
 - **Otherwise** run `blood-audio COMMAND FILE [--argument value]`. The picture goes to a PNG that you then open. `blood-audio COMMAND --help` lists every argument.
@@ -17,17 +17,25 @@ Call `guide` once before your first sound. It has every voice with its fields, t
 1. **Look first.** `inspect` an existing project or `.wav` before you change or replace it. For a new project, `open` with `new`.
 2. **Edit in one batch.** `edit` takes a list of changes that all land or all fail. Its answer names the findings that the changes caused and the ones they fixed, and how loudness and peak moved. `dry` tries without writing.
 3. **Look at it.** You cannot hear the sound, so `visualize` it: does it start at once, does the energy sit where you meant it, do the variations differ, does the loop join?
-4. **Validate.** Fix every error. For each warning, change the sound, or list the code in its `allow` when it is intended.
-5. **Render** `.wav` files, or `export` a folder for a web game.
+4. **Validate.** Use `audit` on banks. Read `passed`, including when a command exits successfully. `strict` fails on errors before writing deliverables. Only intentional warnings can be waived with `allow`.
+5. **Render** WAV masters, or `export` a web bank. `codec: "opus"` needs FFmpeg with libopus and checks the decoded files for length and QA. Default WAV needs no encoder. Reuse a trusted local `cache` directory for repeated renders, checks and exports.
 
 ```bash
 blood-audio open audio.json --new
 blood-audio edit audio.json --changes @changes.json
 blood-audio visualize audio.json --id pickup --out look.png
-blood-audio validate audio.json
+blood-audio validate audio.json --strict
 blood-audio render audio.json --out sounds
 blood-audio qa music.wav --loop --lufs -16      # any .wav, also from elsewhere
 ```
+
+## Iteration
+
+- List `preset` with no arguments. `preset` with `file`, `type`, optional `size`, `power`, `variations` and `dry: true` returns a normal `recipe` for `edit`. Add layers with `fx` for ADSR, filter and pitch sweeps, LFO, saturation, delay, chorus or reverb. The `sample` voice uses `file` relative to the project. Only use local recordings authorized for the job.
+- `compare` with `file`, `id` and `second` gives changes from the first clip to the second. `other` selects a second file. `similarity` screens pairs by level, duration and spectrum; `identical` marks exact sample equality. `budget` estimates decoded memory and WAV payload.
+- `fix` defaults to dry. Inspect `changes` and `preview`, then apply selected changes with `edit`. Only explicit `dry: false` asks `fix` to write. Check the entire project again.
+- For music use `division: 3` for triplets, `patterns` plus track `sequence` for reuse, `progression` plus track `follow: true` for harmony. Section `bars` must sum to the piece length. Export synchronized pieces with matching names and timing for their sections. Verify internal loop boundaries separately from the whole loop.
+- `mix` takes a `scenario` array ordered by `at` (ms) with `id`, optional `gain` (dB), `variation`, `pan`, `distance` and duration `ms`. Give `buses` as a list of `{id, gain, mute}`. Measure dense and sparse timelines. Inspect `pre`, `post`, `first_over_ms`, `peak_voices`, `risks` and `dropped`. Masking flags use a heuristic. The offline master and WebAudio player have different dynamics. See `examples/transit.json` and `examples/transit-events.json` in the repository.
 
 `changes.json`:
 
@@ -55,6 +63,7 @@ blood-audio qa music.wav --loop --lufs -16      # any .wav, also from elsewhere
 | `harsh` | Lower `bright`, or add body. |
 | `cancels` | Pan or detune less. |
 | `cut_off`, `dead_tail` | Change `seconds`, or leave it at 0. |
+| `duplicate` | Change `vary.pitch` or a layer. Identical takes waste space. |
 
 ## Good to know
 

@@ -1,0 +1,88 @@
+namespace blood_audio
+
+fn shape(kind: str) -> std.json.Value { obj().put("type", text(kind)).done() }
+fn ref_to(name: str) -> std.json.Value { obj().put("$$ref", text("#/$$defs/$name")).done() }
+fn array_of(item: std.json.Value) -> std.json.Value { obj().put("type", text("array")).put("items", item.clone()).done() }
+fn fields_schema(fields: [Field], patch: bool) -> std.json.Value {
+    let props = obj()
+    let required: Vec<std.json.Value> = []
+    for f in fields {
+        let spec = match f.kind {
+            .Text => shape("string"), .Flag => shape("boolean")
+            .Object => if f.name == "fx" || f.name == "vary" { ref_to(f.name) } else { obj().put("type", text("object")).put("additionalProperties", shape("string")).done() }
+            .List => match f.name {
+                k if k == "tracks" => array_of(ref_to("track"))
+                k if k == "layers" => array_of(ref_to("layer"))
+                k if k == "sections" => array_of(ref_to("section"))
+                k if k == "arp" || k == "progression" => array_of(shape("number"))
+                _ => array_of(shape("string"))
+            }
+            .Pitch => obj().put("oneOf", list([obj().put("type", text("number")).put("minimum", count(20)).put("maximum", count(20000)).done(), obj().put("type", text("string")).put("pattern", text("^[A-Ga-g][#b]?[0-9]$$")).done()])).done()
+            .Choice { all } => obj().put("enum", list([(try std.json.Value.parse(x)).ok() ?? text(x) for x in all])).done()
+            .Number { lo, hi, whole } => obj().put("type", text(if whole { "integer" } else { "number" })).put("minimum", exact(lo.to_f32())).put("maximum", exact(hi.to_f32())).done()
+        }
+        if f.or == "!" && !patch { required.push(text(f.name)) }
+        if patch && f.or != "!" { spec = obj().put("anyOf", list([spec, shape("null")])).done() }
+        let info = obj().put("description", text(f.says))
+        if f.or != "!" && f.or != "-" && !patch { info = (move info).put("default", (try std.json.Value.parse(f.or)).ok() ?? text(f.or)) }
+        props = (move props).put(f.name, merged(spec, (move info).done()))
+    }
+    obj().put("type", text("object")).put("properties", (move props).done()).put("required", list(required)).put("additionalProperties", flag(false)).done()
+}
+fn change_schema(full: bool) -> std.json.Value {
+    let variants: Vec<std.json.Value> = []
+    for name in ["sound", "music", "layer", "track", "project", "remove", "copy"] {
+        let fields = obj().put("do", obj().put("const", text(name)).done())
+        let need: Vec<std.json.Value> = [text("do")]
+        let part = name == "layer" || name == "track"
+        let recipe = name == "sound" || name == "music"
+        for key in ["id", "name", "of", "to"] {
+            if key == "id" && name == "project" || key == "name" && name != "project" || key == "of" && !part && name != "remove" || key == "to" && name != "copy" { continue }
+            fields = (move fields).put(key, shape("string"))
+            if !(key == "id" && part || key == "of" && name == "remove") { need.push(text(key)) }
+        }
+        let props = (move fields).done()
+        if full && (recipe || part) {
+            let b = Book.new()
+            let shared = at(fields_schema(b.fields(name, ""), true), "properties")
+            props = merged(shared, props)
+            if part {
+                for voice in b.parts {
+                    if voice.place == "" || (name == "track" && voice.place != "both") { continue }
+                    let extra = at(fields_schema(b.fields(name, voice.name), true), "properties")
+                    props = merged(extra, props)
+                }
+                // Different voices give the same key different types and ranges.
+                let loose = obj()
+                if props is .Object { keys, .. } {
+                    for i in 0..keys.len() {
+                        let key = keys.get(i)
+                        loose = (move loose).put(key, if at(shared, key).is_null() && key != "of" && key != "do" { obj().done() } else { at(props, key) })
+                    }
+                }
+                props = (move loose).done()
+            }
+        }
+        variants.push(obj().put("type", text("object")).put("properties", props).put("required", list(need)).put("additionalProperties", flag(!full && (part || recipe))).done())
+    }
+    obj().put("oneOf", list(variants)).done()
+}
+fn project_schema(b: Book, changes: bool) -> std.json.Value {
+    let defs = obj()
+    for key in ["sound", "music", "vary", "fx", "section"] { defs = (move defs).put(key, fields_schema(b.fields(key, ""), false)) }
+    for key in ["layer", "track"] {
+        let voices: Vec<std.json.Value> = []
+        for v in b.parts {
+            if v.place == "" || (key == "track" && v.place != "both") { continue }
+            let spec = fields_schema(b.fields(key, v.name), false)
+            let voice = obj().put("voice", obj().put("const", text(v.name)).done()).done()
+            let extra = obj().put("properties", voice)
+            if key == "track" { extra = (move extra).put("oneOf", list([obj().put("required", list([text(k)])).done() for k in ["steps", "sequence"]])) }
+            voices.push(merged(spec, (move extra).done()))
+        }
+        defs = (move defs).put(key, obj().put("oneOf", list(voices)).done())
+    }
+    let fields = obj().put("version", obj().put("const", count(1)).done()).put("name", shape("string")).put("sounds", array_of(ref_to("sound"))).put("music", array_of(ref_to("music"))).done()
+    let root = if changes { array_of(change_schema(true)) } else { obj().put("type", text("object")).put("properties", fields).put("additionalProperties", flag(false)).done() }
+    merged(root, obj().put("$$schema", text("https://json-schema.org/draft/2020-12/schema")).put("$$defs", (move defs).done()).done())
+}

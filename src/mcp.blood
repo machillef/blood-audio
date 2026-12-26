@@ -37,7 +37,7 @@ pub fn respond(log: Log, v: std.json.Value) -> Option<std.json.Value> needs { st
         m if m == "tools/list" => {
             let all: Vec<std.json.Value> = []
             for t in tools() {
-                let reads = !"open edit render visualize export".contains(t.name)
+                let reads = !" open edit render visualize export preset migrate mix fix ".contains(" ${t.name} ") && !(for a in t.args { if a.name == "cache" { break true } } else { false })
                 all.push(obj().put("name", text(t.name)).put("description", text(t.says)).put("inputSchema", schema(t))
                     .put("annotations", obj().put("readOnlyHint", flag(reads)).put("destructiveHint", flag(!reads)).put("openWorldHint", flag(false)).done()).done())
             }
@@ -59,7 +59,9 @@ priv fn call(log: Log, name: str, args: std.json.Value) -> std.json.Value needs 
         let reply = run(log, name, args)?
         let blocks: Vec<std.json.Value> = [words(if name == "guide" { word(reply.data, "guide") } else { reply.data.encode() })]
         if reply.picture is .Some(png) { blocks.push(obj().put("type", text("image")).put("data", text(std.enc.base64_str(png, std.enc.Base64.Standard))).put("mimeType", text("image/png")).done()) }
-        obj().put("content", list(blocks)).done()
+        let result = obj().put("content", list(blocks))
+        if reply.data.is_object() { result = (move result).put("structuredContent", reply.data) }
+        (move result).done()
     } catch { Fault { code, says, hint } => { err = code.clone(); obj().put("content", list([words(problem(code, says, hint).encode())])).put("isError", flag(true)).done() } }
     log.note("mcp", name, began, err)
     answer

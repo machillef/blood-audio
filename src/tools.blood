@@ -29,7 +29,7 @@ qa: As validate, with all measurements of every take, and targets of your own.
   loop flag Treat a .wav as a loop.
   lufs number Loudness it should have, within 1.5. A project knows its own, a .wav has none.
   peak number Highest true peak it may have, in dBTP. Defaults to -1 for a .wav.
-render: Write .wav files. The same project always gives the same bytes, and the hash of each file proves it.
+render: Write WAV files. With identical sources and toolchain the render is byte reproducible.
   file text! Path of the project file.
   id text Only this sound or piece.
   out text A folder, or a .wav name if only one file comes out. Defaults to the project's name with -wav.
@@ -50,21 +50,63 @@ play: Play it on this machine's speakers. Fails politely when there is no sound 
   id text The sound or piece. Needed if the project has several.
   variation number Which take of the sound. Defaults to 1.
   times number How often in a row, up to 20, to hear a loop go around. Defaults to 1.
-export: Write everything a game needs into one folder: .wav files, manifest.json and blood-audio.js, a small WebAudio player without dependencies.
+export: Write WAV or Opus files, manifest.json and a dependency-free WebAudio player into a folder.
   file text! Path of the project file.
   out text! The folder.
   bits number 16 or 24. Defaults to 16.
 usage: How often each command ran on this machine, how long it took and which errors came back, from the local usage log.
   days number Only the last days. Leave it out for everything.
+schema: JSON Schema for projects or edit batches, generated from the same voice tables as validation.
+  changes flag Describe edit changes instead of projects.
+migrate: Read an unversioned project and save its validated version 1 representation.
+  file text! Project to upgrade.
+  dry flag Report the result without writing.
+preset: List recipes or add one editable sound to a project. Supply file and type to create it.
+  file text Project path. Omit all arguments to list recipes.
+  type text Recipe name from the list.
+  id text New sound id. Defaults to the recipe name with underscores.
+  variations number Number of takes, 1 to 32.
+  size text small, medium or large.
+  power number Intensity from 0 to 1.
+  dry flag Return recipe and QA without writing.
+compare: Compare two rendered clips or WAV files. Returns differences in loudness, peak, bands and duration.
+  file text! First project or WAV.
+  id text First project item.
+  other text Other file. Defaults to the first file.
+  second text Second project item.
+  variation number First take, default 1.
+  take number Second take, default 1.
+similarity: Find duplicate takes and candidates for listening review based on duration, spectrum and level.
+  file text! Project file.
+  id text Only this sound.
+  threshold number Minimum similarity, from 0 to 1. Defaults to 0.95.
+audit: Check individual clips, similarity and storage costs across a whole project.
+  file text! Project file.
+budget: Estimate decoded PCM storage and exact WAV bytes for an entire bank.
+  file text! Project file.
+  bits number WAV bit depth, 16 or 24.
+fix: Suggest a batch of edits for technical findings and measure the result. Dry by default.
+  file text! Project file.
+  dry flag Keep original file. Only explicit false writes.
+mix: Mix timed events offline. Reports pre-master overloads, crowding, repeated sounds and the final measurements.
+  file text! Project file.
+  scenario list! Event objects with id, at (ms), optional variation, gain (dB), pan, distance and ms. In time order.
+  buses list Optional bus settings with id, gain in dB and mute. Sound buses feed sfx, then master. Music feeds master.
+  out text Optional 24-bit WAV.
+  limit number Global polyphony cap, default 32.
+  master flag Use compression and true peak limiting. Defaults to true.
 "
 
-const GUIDE: str = "A project is one JSON file with sounds (short effects) and music (loops and pieces). Everything is synthesised at 48 kHz, and the same file always gives the same bytes.
+const GUIDE: str = "A version 1 project holds sounds (layered effects or recordings) and music (loops and pieces). Render at 48 kHz. Keep local WAV sources beside the project.
 Times are milliseconds unless a field says seconds. Levels are dB. A pitch is a number in Hz or a note such as 'C5' or 'F#3'. A4 is 440 Hz.
 
 1. open with new. Then edit with a list of changes. It renders what changed and tells what became wrong and what got fixed.
 2. visualize shows wave and spectrogram. Look at it: you cannot hear, but you can see late starts, dull or harsh spectra and hard edges.
 3. validate. Fix errors. For a warning, change the sound or list the code in its allow.
-4. render for .wav files, export for a folder a web game can load.
+4. audit for bank costs and duplicates. mix a timed scenario to check overlapping clips. Use strict to fail on QA errors.
+5. render WAV masters. export WAV or Opus for apps. Give cache a directory to reuse unchanged clips.
+
+Call preset with no arguments to list recipes. Use file and type to expand one; dry returns the proposed recipe. fix is dry by default. compare measures two clips. schema describes the project, or the edit list with changes=true.
 
 Changes: {'do': 'sound' or 'music', 'id', fields} adds one or changes the fields given. null takes a field away, a list replaces the old list.
 {'do': 'layer', 'of': sound, 'id', fields} and {'do': 'track', 'of': piece, 'id', fields} add or change one part.
@@ -99,7 +141,7 @@ priv fn letter(part: str, last: bool) -> bool {
 pub fn guide() -> str {
     let b = Book.new()
     let out = plain(GUIDE)
-    for name in ["sound", "vary", "layer", "music", "track"] { out.push("\n${b.print(name, false)}") }
+    for name in ["sound", "vary", "layer", "fx", "music", "section", "track", "event", "bus"] { out.push("\n${b.print(name, false)}") }
     out.push("\nVoices, each with its own fields. In a track the steps give hz and ms.\n${b.print("", true)}")
     out
 }
@@ -118,6 +160,17 @@ pub fn tools() -> Vec<Tool> {
         let last = out.len() - 1
         out[last].args.push(Arg { name: words[0].clone(), kind: words[1].replace("!", ""), needed: words[1].ends_with("!"), says: plain(line[from..]) })
     }
+    for t in mut out {
+        if " validate qa render export mix audit ".contains(" ${t.name} ") {
+            t.args.push(Arg { name: "strict", kind: "flag", needed: false, says: "Fail on QA errors before writing output." })
+        }
+        if " validate qa render export visualize mix audit budget compare similarity fix inspect ".contains(" ${t.name} ") {
+            t.args.push(Arg { name: "cache", kind: "text", needed: false, says: "Optional directory for reusable 32-bit float renders." })
+        }
+        if t.name == "export" {
+            t.args.push(Arg { name: "codec", kind: "text", needed: false, says: "wav (default) or opus (requires ffmpeg with libopus). Rechecks decoded Opus." })
+        }
+    }
     out
 }
 pub fn tool(name: str) -> Tool fails { Fault } {
@@ -134,9 +187,14 @@ pub fn schema(t: Tool) -> std.json.Value {
         match a.kind {
             k if k == "text" => { o = (move o).put("type", text("string")) }
             k if k == "flag" => { o = (move o).put("type", text("boolean")) }
-            k if k == "list" => { o = (move o).put("type", text("array")).put("items", obj().put("type", text("object")).done()) }
+            k if k == "list" => {
+                let item = if a.name == "changes" { change_schema(false) } else { fields_schema(Book.new().fields(if a.name == "buses" { "bus" } else { "event" }, ""), false) }
+                o = (move o).put("type", text("array")).put("items", item)
+            }
             _ => { o = (move o).put("type", text("number")) }
         }
+        if a.name == "codec" { o = (move o).put("enum", list([text("wav"), text("opus")])) }
+        if a.name == "bits" { o = (move o).put("enum", list([count(16), count(24)])) }
         props = (move props).put(a.name, (move o).put("description", text(a.says)).done())
     }
     obj().put("type", text("object")).put("properties", (move props).done()).put("required", list(must)).put("additionalProperties", flag(false)).done()

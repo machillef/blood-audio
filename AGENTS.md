@@ -4,6 +4,8 @@
 
 Build a clean, reusable, agent-native procedural audio, SFX, and music studio in Blood on top of Blood's built-in `audio` package (`Dep { name: "audio", source: .Blood }`), with **both MCP and CLI on one shared core**.
 
+The product is for agents only. Keep authoring and verification headless. Target general audio work across applications, media, environments and games. Keep integrations optional and independent of any one game or genre. Do not add an editor or a human-facing studio.
+
 ## Architecture Rules
 
 - Reuse Blood's standard `audio` package (`core`, `dsp`, `score`, `verify`) rather than rewriting DSP primitives from scratch.

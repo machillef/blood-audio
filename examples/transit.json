@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "name": "Night transit",
+  "sounds": [
+    {"id":"gate","bus":"movement","channels":1,"lufs":-23,"variations":3,"vary":{"pitch":0.8,"time":4},"cooldown":60,"polyphony":2,"priority":30,"layers":[
+      {"voice":"tap","hz":360,"to":90,"ms":70},
+      {"voice":"strike","material":"metal","hz":525,"ms":185,"gain":-8,"fx":{"highpass":250,"space":"room","wet":0.14}}
+    ]},
+    {"id":"alert","bus":"ui","priority":90,"duck":9,"lufs":-18,"layers":[
+      {"voice":"chime","hz":"D5","ms":185},
+      {"voice":"chime","hz":"B5","ms":300,"at":100,"fx":{"delay":120,"feedback":0.28,"wet":0.16}}
+    ]},
+    {"id":"depart","bus":"ambience","lufs":-26,"layers":[
+      {"voice":"analog","patch":"strings","hz":"D3","ms":1500,"fx":{"attack":100,"decay":300,"sustain":0.8,"release":500,"chorus":0.22,"lfo":4,"vibrato":0.12,"lowpass":520,"cutoff_to":2600,"pitch_to":3}},
+      {"voice":"air","hz":450,"to":2100,"ms":1800,"pan":-0.65,"pan_to":0.65,"gain":-8}
+    ]}
+  ],
+  "music": [
+    {"id":"night","bpm":120,"bars":4,"key":"D","scale":"dorian","lufs":-23,"division":3,
+      "sections":[{"id":"intro","bars":1},{"id":"travel","bars":2,"bpm":144},{"id":"arrival","bars":1,"gain":-3}],
+      "patterns":{"rise":"1..3..5..2..","answer":"6..5..3..1.."},"progression":[1,4,2,5],
+      "tracks":[
+        {"voice":"glass","follow":true,"sequence":["rise","answer"],"gain":-4},
+        {"voice":"string","follow":true,"steps":"1.....5.....","chord":"open","octave":3},
+        {"voice":"bass","follow":true,"steps":"1~~~~~","octave":2,"gain":-6}
+      ]},
+    {"id":"motion","bpm":120,"bars":4,"division":3,"lufs":-25,
+      "sections":[{"id":"intro","bars":1},{"id":"travel","bars":2,"bpm":144},{"id":"arrival","bars":1,"gain":-3}],
+      "tracks":[
+        {"voice":"drum","role":"hat","steps":"x.o","gain":-6},
+        {"voice":"drum","role":"kick","steps":"x.....x..o.."},
+        {"voice":"mallet","material":"membrane","octave":2,"steps":"...1.....2..","from":2,"to":3}
+      ]}
+  ]
+}

@@ -1,6 +1,6 @@
 # blood-audio
 
-Sound effects and music loops from JSON, written in [Blood](https://github.com/anomalyco/blood) for agents and scripts. The same 11 commands synthesise, check, draw and export them from the **command line** and over **MCP**, without a sound device.
+Headless audio authoring in [Blood](https://github.com/anomalyco/blood) for agents. The same 20 commands work from the **command line** and over **MCP**. Build effects, layer recordings, arrange music, simulate a mix and export it for an application, film or game. No audio device or hosted generation service is required.
 
 > Personal experiment — no support or maintenance commitment; external PRs and issues are disabled.
 
@@ -21,7 +21,7 @@ One recipe, five footsteps ([1](docs/renders/step.1.wav), [2](docs/renders/step.
 
 ## Build
 
-Linux, Blood 0.0.23 and clang.
+Linux, Blood 0.0.23 and clang. Only Opus export needs FFmpeg with libopus. The Python 3 tests detect Node, Chrome or Chromium and FFmpeg, and report missing optional tools as skips. `BLOOD_AUDIO_CHROME` can point to a browser executable.
 
 ```bash
 tools/build.sh          # build/blood-audio, one program without libraries of its own
@@ -42,7 +42,7 @@ blood-audio guide                                 # every voice with its fields,
 blood-audio open game.json --new
 blood-audio edit game.json --changes '{"do":"sound","id":"pickup","layers":[{"voice":"chime","hz":"E6","ms":260}]}'
 blood-audio visualize game.json --id pickup       # game-pickup.png
-blood-audio validate game.json
+blood-audio validate game.json --strict
 blood-audio render game.json --out sounds --stems
 blood-audio qa any.wav --loop --lufs -16
 blood-audio COMMAND --help                        # every argument
@@ -55,12 +55,12 @@ As an MCP server, for any client that takes this form:
 ```
 
 - **One core.** Both doors read the same command table and call the same function. The tests make the same calls through both and compare answers, projects, `.wav` files and pictures byte for byte.
-- **Sounds** are layers of 19 voices: struck wood, glass and metal, taps, air, friction, console chips, plucked strings, choir, brass and more. A sound can have up to 32 variations that stray from the recipe by as much as you allow.
-- **Music** is tracks of steps along a scale. A loop folds its ring-out into its start, so it repeats without a seam.
+- **Sounds** combine 20 synth voices and a WAV sample voice. Use up to 32 takes. `preset` lists 36 editable recipes including notifications, weather, wildlife, machinery and foley.
+- **Music** uses scale degrees, reusable step patterns, progressions and named sections with tempo and dynamics. Whole-piece loops fold the ring-out into the start.
 - **Edits are all or nothing.** `edit` takes a list of changes, renders what changed, and answers with the problems that appeared, the ones that went away and how the loudness moved.
 - **`validate` and `qa`** find silence, dead channels, clipping, true peaks over the limit, clicks, loop seams, wrong loudness, late starts, cut-off ends, mud, harshness, and channels that cancel out. They also take any `.wav`.
 - **`render`** gives the same bytes for the same file. `--stems` writes the layers or instrument groups as well.
-- **`export`** writes the `.wav` files, `manifest.json` and `blood-audio.js`, a WebAudio player without dependencies.
+- **`export`** writes WAV or Ogg Opus files, `manifest.json` and `blood-audio.js`, a WebAudio player without dependencies.
 - **`play`** hands the sound to `pw-play`, `paplay` or `aplay`, and says so when there is none.
 
 [`docs/SKILL.md`](docs/SKILL.md) is a skill for agents. Copy it to `.claude/skills/blood-audio/SKILL.md` in a project that uses the program, or to where your agent looks for skills.
@@ -73,7 +73,68 @@ const bank = await loadBank("./audio/");
 button.onclick = async () => { await bank.resume(); bank.play("step"); bank.music("theme"); };
 ```
 
-`play` never picks the same variation twice in a row.
+With multiple takes, automatic playback avoids consecutive repeats of a take index. The seed defaults to 1.
+
+## Agent workflows
+
+```bash
+blood-audio schema > project.schema.json
+blood-audio schema --changes > changes.schema.json
+blood-audio preset
+blood-audio preset game.json --type machine.servo --size small --variations 4
+blood-audio audit game.json --cache build/cache --strict
+blood-audio compare game.json --id machine_servo --second machine_servo --take 2
+blood-audio similarity game.json --threshold 0.95
+blood-audio budget game.json --bits 24
+blood-audio fix game.json --dry
+```
+
+`schema` describes the JSON structure. `open` checks additional rules such as valid references, pattern lengths and bar ranges. The current project version is 1. Reading an unversioned file is supported; `migrate` or the next successful edit writes version 1. Keep version control for rollback. Unknown versions fail. MCP returns `structuredContent` alongside text and optional image blocks.
+
+`--strict` makes a QA error fail the command with `qa_failed` before writing deliverables. A cache may still be populated. Without it, read `passed` even on exit 0. Only warnings can go in `allow`. `fix` suggests edits and previews the affected clips. Pass `--dry false` explicitly to apply supported changes (duplicate takes, empty tails, peak targets and delayed layers); inspect remaining findings. For other problems use `edit`. An explicit `--cache DIR` shares unquantized float WAVs across commands. Keys include version, recipe, take and recorded sample content. Keep this directory local and trusted; clearing it costs a rerender. The renderer batches jobs, but still holds finished clips in memory.
+
+`budget` reports WAV bytes and decoded float PCM bytes at 48 kHz, excluding player, metadata and browser overhead. `audit` adds clip QA and pair screening. `similarity` compares duration, loudness and four RMS bands. Up to 200 pairs are returned. A high score suggests review; only `identical` means the rendered samples match. `compare` reports second minus first; it also accepts `compare a.wav --other b.wav`.
+
+### Recordings and effects
+
+Use an authorized local recording relative to the project. The sample is resampled at render time. Avoid changing sources during a render. This example mixes a recording with a synthetic layer:
+
+```json
+{"do":"sound","id":"latch","layers":[
+  {"voice":"sample","file":"takes/latch.wav","rate":0.94,"fx":{"highpass":80,"eq_hz":1200,"eq_db":2}},
+  {"voice":"strike","material":"metal","hz":370,"gain":-9,"fx":{"space":"room","wet":0.16}}
+]}
+```
+
+`guide` gives all field ranges. The optional `fx` object on a layer handles ADSR (ms, sustain 0–1), pitch and gain ramps, an LFO in Hz, tremolo, vibrato, filter sweeps, EQ, tape drive, distortion, chorus, delay and room, hall, outside or cave reflections. Use `tail` in ms for effect decay. The main sound's explicit `seconds` still caps the whole result.
+
+### Timed audio and adaptive music
+
+[`transit.json`](examples/transit.json) is a station soundscape with three takes of a gate, an alert, an analog pad and two synchronized music layers. Each beat has three steps. The middle section changes tempo. `progression` repeats scale degrees across bars for tracks with `follow: true`. A track takes either `steps` or `sequence`, an ordered list of names from the piece's `patterns`.
+
+```bash
+blood-audio mix examples/transit.json --scenario @examples/transit-events.json --out build/transit.wav --strict
+blood-audio export examples/transit.json --out build/transit --codec opus --strict
+```
+
+Events are ordered by `at` in milliseconds. Optional `ms` trims or repeats a looping source. Set `gain` in dB, `pan`, `distance` and `variation`. `mix` cycles takes by default. `--buses '[{"id":"music","gain":-4},{"id":"movement","mute":true}]'` adjusts groups. `--limit` caps simultaneous cues including music. `pre`, `post`, `first_over_ms`, `peak_voices`, `dropped` and `risks` describe the mix. A masking risk is a difference of 10 dB or more in overlapping clips' whole-clip mid-band levels. It is a heuristic, not an audibility test. `--master false` disables compression and limiting. Inspect `pre` for overloads: unprotected WAV output can clip.
+
+```js
+const bank = await loadBank("./transit/", { preload: ["ui", "music"], seed: 17 });
+await bank.load(["movement", "ambience"]);
+await bank.resume(); // within a user gesture for a live AudioContext
+bank.music(["night", "motion"], { levels: { motion: 0 }, loopFrom: "travel", loopTo: "arrival" });
+bank.layer("motion", 0.7, { sync: "beat", fade: 0.2 });
+bank.play("gate", { position: [1, 0, -2] });
+bank.volume("movement", 0.8);
+bank.play("alert"); // ducks the music
+// Later, schedule the outro:
+bank.music("night", { section: "arrival", sync: "bar", loop: false });
+```
+
+Use equal durations and section maps for simultaneous layers. `loopTo` is exclusive. Check interior region seams separately; automatic seam QA covers whole loops. Load by ID or bus before playback (`preload: false` defers everything). `play` returns `null` when suppressed. Custom buses feed `sfx`; `sfx` and `music` feed `master`. `volume` uses linear gain and `mute` toggles a bus. Set `cooldown` (ms), `polyphony`, `priority` and music `duck` (dB) per sound. The browser caps effects separately from music, uses seeded take selection, spatial panning and WebAudio dynamics. Offline mix uses Blood DSP; it does not emulate a browser sample for sample.
+
+Opus export verifies duration and checks each decoded file including loop joins before strict delivery. Use a browser with Ogg Opus decoding. Choose WAV for lossless output. A consumer such as `blood-3d` can read the version 1 manifest without loading the JS player.
 
 ## Showcase
 
@@ -121,8 +182,8 @@ Clips are rendered on all cores, one clip on one core, so the theme takes most o
 ## Limits
 
 - Checks measure, they do not listen. A file that passes is technically clean, and may still sound dull or wrong.
-- A 48 kHz sample rate, 16 or 24 bits, `.wav` only. No recorded samples, no other formats.
-- Music has 16th-note steps, one tempo and one scale for each piece. The kits and voices are those of Blood's `audio` package.
+- Render at 48 kHz, 16 or 24 bits for WAV. Sample layers read mono/stereo WAV, with up to 60 seconds per layer. Opus is export-only. Reproducibility for Opus also requires the same FFmpeg and libopus builds.
+- A piece has one scale and meter. Tempo changes occur on section boundaries. The kits and voices use Blood's `audio` package.
 - A mono file counts as heard from two speakers, so it is as loud as the same sound in stereo. Meters that count one channel, such as `ffmpeg -af ebur128` without `dualmono=true`, read 3 LU less.
 - Loudness is defined over 400 ms. A shorter sound is measured as if silence followed it.
 - Hashes hold for one version of the program and of Blood's `audio` package. A newer one may sound slightly different.
@@ -136,6 +197,8 @@ Clips are rendered on all cores, one clip on one core, so the theme takes most o
 | `src/voices.blood`, `project.blood` | The fields of sounds and music, and changes to a project. |
 | `src/synth.blood`, `check.blood`, `picture.blood` | Synthesis on top of `audio` and `audio.sfx`, the checks, the picture. |
 | `src/player.blood` | The WebAudio player that `export` writes. |
+| `src/effects.blood`, `presets.blood` | Layer processing and editable recipes. |
+| `src/mix.blood`, `review.blood`, `schema.blood` | Timed mix, bank checks, comparisons and JSON schemas. |
 | `tests/`, `tools/`, `examples/` | Outside tests, build and measuring scripts, the showcase. |
 
 All sounds and pictures here are original and synthesised. MIT license, see [LICENSE](LICENSE).
