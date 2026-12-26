@@ -24,9 +24,12 @@ export async function loadBank(base, {
   if (!Number.isInteger(limit) || limit < 1) throw new Error("Invalid voice limit");
   const table = entries => new Map(Object.entries(entries).map(([id,e]) => [id,{...e}]));
   const sounds = table(manifest.sounds), pieces = table(manifest.music);
-  for (const e of sounds.values()) e.bus ??= "sfx";
+  for (const e of sounds.values()) {
+    e.bus ??= "sfx";
+    if (!Number.isInteger(e.polyphony) || e.polyphony < 1) e.polyphony = 16;
+  }
   const entries = [...sounds, ...pieces];
-  const active = new Set(), groups = new Map();
+  const active = new Set(), musicVoices = new Set(), groups = new Map();
   let current = [];
   const master = new GainNode(context, {gain: 1});
   if (protect && typeof DynamicsCompressorNode !== "undefined") {
@@ -74,7 +77,7 @@ export async function loadBank(base, {
     const voices = [...active].filter(v => v.duck && v.end > now);
     level(param, now);
     const times = new Set([now]);
-    for (const v of voices) { if (v.at > now) times.add(v.at); times.add(v.end); }
+    for (const v of voices) { if (v.at > now) times.add(v.at); if (Number.isFinite(v.end)) times.add(v.end); }
     const sorted = [...times].sort((a,b) => a-b);
     let last = param.value;
     for (const [i,t] of sorted.entries()) {
@@ -105,11 +108,12 @@ export async function loadBank(base, {
       gain: gain.gain,
       stop(seconds = 0.02, when = context.currentTime) {
         const t = Math.max(context.currentTime,when);
-        if (this.end <= t) return;
+        if (this.end <= t || this.stopAt <= t && this.end <= t+seconds) return;
+        this.stopAt = t;
+        this.end = Math.min(this.end, t < at ? t : t+seconds);
         level(gain.gain,t);
-        gain.gain.linearRampToValueAtTime(0,t+seconds);
-        source.stop(t+seconds);
-        this.end = Math.min(this.end,t+seconds);
+        gain.gain.linearRampToValueAtTime(0,this.end);
+        source.stop(this.end);
         if (this.duck) duck();
       },
     };
@@ -122,7 +126,7 @@ export async function loadBank(base, {
   };
   function boundary(unit = "bar", after = context.currentTime) {
     if (!current.length) return after;
-    const {at, piece, source, rate, offset} = current[0];
+    const {at, piece, source, rate, offset} = [...musicVoices].findLast(v => v.at <= after && after < v.end) ?? current[0];
     const time = (Math.max(at,after)-at)*rate + offset;
     const duration = source.loop && source.loopEnd || source.buffer.duration;
     const local = source.loop && time >= duration
@@ -157,14 +161,16 @@ export async function loadBank(base, {
       const at = Math.max(context.currentTime,options.when ?? 0);
       if (variation !== undefined && !sound.buffers[variation-1]) throw new Error(`blood-audio: "${id}" has no variation ${variation}`);
       if (sound.cooldown && Math.abs(at - sound.lastTime) < sound.cooldown/1000) return null;
-      const busy = [...active].filter(v => v.at <= at && v.end > at && !v.stolen);
+      // A stolen voice occupies its slot until the replacement starts, excluding its short fade.
+      const busyAt = t => [...active].filter(v => v.at <= t && t < v.end && t < (v.stolenAt ?? Infinity));
+      const busy = busyAt(at);
       const same = busy.filter(v => v.id === id);
       const priority = sound.priority ?? 50;
-      if (same.length >= (sound.polyphony ?? 16) || busy.length >= limit) {
-        const pool = same.length >= (sound.polyphony ?? 16) ? same : busy;
+      if (same.length >= sound.polyphony || busy.length >= limit) {
+        const pool = same.length >= sound.polyphony ? same : busy;
         const victim = pool.reduce((a,b) => a.priority <= b.priority ? a : b);
         if (victim.priority > priority) return null;
-        victim.stolen = true;
+        victim.stolenAt = at;
         victim.stop(0.005,at);
       }
       seed = (Math.imul(seed,1664525)+1013904223) >>> 0;
@@ -173,6 +179,15 @@ export async function loadBank(base, {
       if (skip && pick >= sound.last) pick++;
       if (variation !== undefined) pick = variation - 1;
       const voice = start(sound.buffers[pick], {to:group(sound.bus || "sfx"),...options});
+      // An out-of-order insertion must also respect slots already booked in the future.
+      for (const v of active) {
+        if (v.at <= at || v.at >= voice.end || v.at >= (voice.stolenAt ?? Infinity)) continue;
+        const booked = busyAt(v.at);
+        if (booked.length >= limit || booked.filter(x => x.id === id).length >= sound.polyphony) {
+          voice.stolenAt = v.at;
+        }
+      }
+      if (voice.stolenAt !== undefined) voice.stop(0.005,voice.stolenAt);
       sound.last = pick;
       sound.lastTime = at;
       Object.assign(voice,{id,priority,duck:sound.duck});
@@ -197,10 +212,12 @@ export async function loadBank(base, {
       const offset = marker(section), loopStart = marker(loopFrom), loopEnd = marker(loopTo);
       if (loopTo && (loopStart >= loopEnd || offset >= loopEnd)) throw new Error("Invalid loop range");
       when = sync ? boundary(sync,when) : Math.max(context.currentTime,when);
-      for (const old of current) old.stop(fade,when);
+      for (const old of musicVoices) old.stop(fade,when);
       current = tracks.map((piece,i) => {
         const key = ids[i];
         const v = start(piece.buffers[0], {loop:piece.loop,to:musicInput,...options,volume:levels[key] ?? options.volume ?? 1,fade,when,offset,loopStart,loopEnd});
+        musicVoices.add(v);
+        v.source.onended = () => musicVoices.delete(v);
         return Object.assign(v,{id:key,piece,rate:options.rate ?? 1,offset});
       });
       return current[0];
@@ -213,7 +230,7 @@ export async function loadBank(base, {
       v.gain.linearRampToValueAtTime(volume,t+fade);
     },
     stopMusic(seconds = 0.5) {
-      for (const v of current) v.stop(seconds);
+      for (const v of musicVoices) v.stop(seconds);
       current = [];
     },
   };

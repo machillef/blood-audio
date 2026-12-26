@@ -9,7 +9,12 @@ fn fields_schema(fields: [Field], patch: bool) -> std.json.Value {
     for f in fields {
         let spec = match f.kind {
             .Text => shape("string"), .Flag => shape("boolean")
-            .Object => if f.name == "fx" || f.name == "vary" { ref_to(f.name) } else { obj().put("type", text("object")).put("additionalProperties", shape("string")).done() }
+            .Object => if f.name == "fx" || f.name == "vary" {
+                ref_to(if patch { "${f.name}_patch" } else { f.name })
+            } else {
+                let value = if patch { obj().put("type", list([text("string"), text("null")])).done() } else { shape("string") }
+                obj().put("type", text("object")).put("additionalProperties", value).done()
+            }
             .List => match f.name {
                 k if k == "tracks" => array_of(ref_to("track"))
                 k if k == "layers" => array_of(ref_to("layer"))
@@ -70,6 +75,9 @@ fn change_schema(full: bool) -> std.json.Value {
 fn project_schema(b: Book, changes: bool) -> std.json.Value {
     let defs = obj()
     for key in ["sound", "music", "vary", "fx", "section"] { defs = (move defs).put(key, fields_schema(b.fields(key, ""), false)) }
+    if changes {
+        for key in ["vary", "fx"] { defs = (move defs).put("${key}_patch", fields_schema(b.fields(key, ""), true)) }
+    }
     for key in ["layer", "track"] {
         let voices: Vec<std.json.Value> = []
         for v in b.parts {

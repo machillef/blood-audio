@@ -26,7 +26,8 @@ priv fn recordings(mut book: Book, v: std.json.Value, path: str) -> str needs { 
         let c = read_wav(src, false, Aim {})?
         if c.buf.frames() == 0 { fail bad("$file is empty") }
         let data = try { audio.encode_wav_f32(c.buf)? } catch { _ => fail bad("cannot fingerprint $file") }
-        let hash = hash_of(data)
+        // Exclude cached sample layers rendered before the trim fade.
+        let hash = "wav2:${hash_of(data)}"
         hashes.push(hash)
         book.samples.push((file, move c.buf, hash))
     }

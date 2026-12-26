@@ -3,6 +3,24 @@
 <script type="module">
 async function render() {
   const { loadBank } = await import("./blood-audio.js");
+  const timeline = new OfflineAudioContext(2,48000*2,48000);
+  const scheduled = await loadBank(".",{context:timeline,preload:["music","ui","movement"],limit:1,protect:false});
+  scheduled.music(["night","motion"],{fade:0});
+  scheduled.music("night",{when:1.2,fade:0.1});
+  const first = scheduled.play("alert",{loop:true,volume:0});
+  scheduled.play("alert",{when:1.2,volume:0});
+  if (scheduled.play("gate",{when:0.4}) !== null) throw new Error("Early voice stolen before its replacement starts");
+  const middle = scheduled.play("alert",{when:0.6,loop:true,volume:0});
+  if (!middle || first.end > 0.61 || middle.end > 1.21) throw new Error("Overlapping voice slots");
+  const paused = timeline.suspend(0.25);
+  const rendered = timeline.startRendering();
+  await paused;
+  scheduled.stopMusic(0.05);
+  await timeline.resume();
+  const channel = (await rendered).getChannelData(0);
+  if (!channel.slice(0,10000).some(x => Math.abs(x)>0.001) || channel.slice(16000).some(x => Math.abs(x)>0.00001)) {
+    throw new Error("stopMusic must stop playing layers and cancel pending transitions");
+  }
   const context = new OfflineAudioContext(2,48000*4,48000);
   const bank = await loadBank(".",{context,preload:["music","ui"],limit:2});
   let unloaded = false;

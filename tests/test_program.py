@@ -146,6 +146,32 @@ class Program(unittest.TestCase):
         self.assertIn("fx", schema["$defs"])
         self.assertEqual(len(schema["$defs"]["layer"]["oneOf"]), 21)
 
+    def test_nested_patch_deletions(self):
+        self.start([{"do":"sound","id":"s","vary":{"pitch":1,"time":3},
+                     "layers":[{"voice":"tone","fx":{"highpass":100,"attack":5}}]}])
+        edits = [{"do":"sound","id":"s","vary":{"pitch":None}},
+                 {"do":"layer","of":"s","id":"tone","fx":{"highpass":None}}]
+        cli("edit", self.file, "--changes", json.dumps(edits))
+        sound = json.loads(self.file.read_text())["sounds"][0]
+        self.assertEqual(sound["vary"], {"time":3})
+        self.assertEqual(sound["layers"][0]["fx"], {"attack":5})
+        schema = cli("schema", "--changes")
+        for edit, key, field in zip(edits, ("vary","fx"), ("pitch","highpass")):
+            variant = next(v["properties"] for v in schema["items"]["oneOf"] if v["properties"]["do"]["const"] == edit["do"])
+            ref = variant[key]["anyOf"][0]["$ref"].split("/")[-1]
+            self.assertIn({"type":"null"}, schema["$defs"][ref]["properties"][field]["anyOf"])
+            self.assertEqual(schema["$defs"][key]["properties"][field]["type"], "number")
+
+    def test_sample_trim_inside_a_longer_sound(self):
+        # At 125 ms this wave is at a peak. The second layer keeps the mix open past the cut.
+        tone(self.dir / "source.wav", turns=442)
+        self.start([{"do":"sound","id":"s","layers":[{"voice":"sample","file":"source.wav","ms":125},
+                                                      {"voice":"tone","at":200,"ms":100}]}])
+        clip = cli("render", self.file, "--out", self.dir / "out")["files"][0]
+        for ch in samples(clip["file"]):
+            self.assertGreater(max(map(abs, ch[5400:5760])), 0.01)
+            self.assertLess(abs(ch[5999] - ch[6000]), 0.001)
+
     def test_sample_effects_and_cache_invalidation(self):
         wav = tone(self.dir / "voice.wav", rate=44100, frames=11025, turns=110, channels=1)
         effects = {"highpass":80,"lowpass":9000,"lfo":5,"vibrato":0.2,"wobble":1,"attack":10,

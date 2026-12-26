@@ -113,10 +113,16 @@ pub fn layers(s: std.json.Value, take: u64, book: Book) -> Vec<Stem> {
                 let step = num(p, "rate") * buf.sample_rate.to_f64() / 48000.0
                 let begin = audio.ns_to_frame(ms(start), audio.SR)
                 let pan = part(p, "pan")
-                for k in begin..std.num.min(from.frames(), begin + audio.ns_to_frame(ms(num(p, "ms")), audio.SR)) {
+                let stop = std.num.min(from.frames(), begin + audio.ns_to_frame(ms(num(p, "ms")), audio.SR))
+                if stop <= begin { continue }
+                // Fade a trimmed recording before effects, even if another layer rings on.
+                let cut = (stop - begin).to_f64() * step + 0.5 < buf.frames().to_f64()
+                let level = gain_of(gain).to_f32()
+                for k in begin..stop {
                     let (l, r) = audio.sinc_stereo_bandlimited(buf.samples, buf.frames(), (k - begin).to_f64() * step, step)
-                    from.samples[k * 2] = l * gain_of(gain).to_f32() * (1.0 - pan.max(0.0))
-                    from.samples[k * 2 + 1] = r * gain_of(gain).to_f32() * (1.0 + pan.min(0.0))
+                    let g = if cut { level * ((stop - k - 1).to_f32() / 240.0).min(1.0) } else { level }
+                    from.samples[k * 2] = l * g * (1.0 - pan.max(0.0))
+                    from.samples[k * 2 + 1] = r * g * (1.0 + pan.min(0.0))
                 }
             }
         } else if scored(book, word(p, "voice")) {
