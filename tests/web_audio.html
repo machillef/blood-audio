@@ -3,6 +3,15 @@
 <script type="module">
 async function render() {
   const { loadBank } = await import("./blood-audio.js");
+  const overlap = new OfflineAudioContext(2,48000,48000);
+  const alerts = await loadBank(".",{context:overlap,preload:["movement","ui"],limit:1,protect:false});
+  const later = alerts.play("gate",{when:0.6,pan:1});
+  const earlier = alerts.play("gate",{when:0.25,pan:1});
+  const alert = alerts.play("alert",{loop:true,pan:-1});
+  if (alert.end !== Infinity || later.end !== later.at || earlier.end !== earlier.at) throw new Error("Future bookings overrode alert priority");
+  const output = await overlap.startRendering();
+  if (output.getChannelData(1).some(x => Math.abs(x)>0.00001) ||
+      !output.getChannelData(0).slice(30000).some(x => Math.abs(x)>0.001)) throw new Error("Alert interrupted by a lower priority sound");
   const timeline = new OfflineAudioContext(2,48000*2,48000);
   const scheduled = await loadBank(".",{context:timeline,preload:["music","ui","movement"],limit:1,protect:false});
   scheduled.music(["night","motion"],{fade:0});

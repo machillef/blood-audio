@@ -498,8 +498,8 @@ console.log(JSON.stringify({ log, repeats, refused, missing }));
         self.assertEqual(r.returncode, 0, r.stderr)
         got = json.loads(r.stdout)
         size = lambda name: (web / name).stat().st_size
-        # All 40 calls are at the same audio time. The next hit steals the oldest active voice.
-        self.assertEqual(got["log"], [["stop"], ["start", size("hit.2.wav"), False], ["start", size("loop.wav"), True], ["stop"], ["start", size("loop.wav"), True], ["stop"]])
+        # The replacement starts at the same audio time; only a successful start displaces a voice.
+        self.assertEqual(got["log"], [["start", size("hit.2.wav"), False], ["stop"], ["start", size("loop.wav"), True], ["stop"], ["start", size("loop.wav"), True], ["stop"]])
         self.assertEqual(got["repeats"], 0)
         self.assertIn('no "nope"', got["refused"])
         self.assertIn("404", got["missing"])
