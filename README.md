@@ -21,7 +21,7 @@ One recipe, five footsteps ([1](docs/renders/step.1.wav), [2](docs/renders/step.
 
 ## Build
 
-Linux, Blood 0.0.24 and clang. Only Opus export needs FFmpeg with libopus. The Python 3 tests detect Node, Chrome or Chromium and FFmpeg, and report missing optional tools as skips. `BLOOD_AUDIO_CHROME` can point to a browser executable.
+Linux, Blood 0.0.25 and clang. Only Opus export needs FFmpeg with libopus. The Python 3 tests detect Node, Chrome or Chromium and FFmpeg, and report missing optional tools as skips. `BLOOD_AUDIO_CHROME` can point to a browser executable.
 
 ```bash
 tools/build.sh          # build/blood-audio, one program without libraries of its own
